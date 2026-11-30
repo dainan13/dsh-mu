@@ -461,7 +461,10 @@ def instance_view(st: dict, name: str) -> dict:
         "resources": resources,
         "user": inst.get("user", ""),
         "port": port,
-        "state": inst.get("state", "?"),
+        # P3：页面显示的状态以 sqlite 的 desired + 运行态为准（openrc 记账不再参与）
+        "state": ("running"
+                  if (mu.read_instance_state(name) or {}).get("pid")
+                  and mu.port_in_use(port) else "stopped"),
         "live": mu.port_in_use(port),
         "activity": mu.instance_activity(name),
         "activity_age": mu.human_age(mu.instance_activity(name)["age_s"]),
@@ -488,9 +491,12 @@ def instance_view(st: dict, name: str) -> dict:
         # 「上次为什么起不来 / 为什么被重启」——以前只能翻日志猜 ✗
         "last_failure": inst.get("last_failure") or {},
         "last_failure_count": int(inst.get("last_failure_count") or 0),
-        "last_restart_reason": str(inst.get("last_restart_reason") or ""),
-        "last_restart_at": int(inst.get("last_restart_at") or 0),
-        "started_at": int(inst.get("started_at", 0) or 0),
+        # P3：最近自动重启从 sqlite 的 instance_events 取（单一来源）
+        "last_restart_reason": str((mu.instance_last_auto_restart(name) or {}).get("reason") or ""),
+        "last_restart_at": int((mu.instance_last_auto_restart(name) or {}).get("at") or 0),
+        # 本次启动时间也以 sqlite 运行态为准
+        "started_at": int((mu.read_instance_state(name) or {}).get("started_at")
+                          or inst.get("started_at", 0) or 0),
         "port_range": [int(x) for x in (st["config"].get("port_range") or [])],
     }
 
@@ -2140,6 +2146,8 @@ class Handler(BaseHTTPRequestHandler):
                     "name": n,
                     "running": bool(i.get("state") == "running"),
                     "runtime": str(i.get("runtime") or ""),
+                    "runtime_used": str(i.get("runtime_used") or ""),
+                    "runtime_default": mu.runtime_default_id(),
                     "effective": mu.resolve_instance_runtime(n),
                 })
             # 「默认」是个**指针**，不是一次实际分配 ✗
@@ -2607,16 +2615,29 @@ class Handler(BaseHTTPRequestHandler):
                 payload["job"] = json.loads(mu.read_text(path) or "null")
             return 200, payload
         if name == "events":
-            want = int((query.get("limit") or ["100"])[0] or 100)
+            want = max(1, min(int((query.get("limit") or ["100"])[0] or 100), 200))
             kind = str((query.get("kind") or [""])[0])
             inst = str((query.get("instance") or [""])[0])
-            rows = list(reversed(st.get("events") or []))
+            # P4：事件只有一份——sqlite events 表（state.json 里的已导入并冻结）
+            sql = "SELECT ts, kind, target, detail FROM events"
+            where, args = [], []
             if kind:
-                rows = [row for row in rows if str(row.get("kind", "")).startswith(kind)]
+                where.append("kind LIKE ?")
+                args.append(kind + "%")
             if inst:
-                rows = [row for row in rows if row.get("instance") == inst]
-            return 200, {"events": rows[:max(1, min(want, 200))],
-                         "total": len(st.get("events") or [])}
+                where.append("target = ?")
+                args.append(inst)
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            sql += " ORDER BY ts DESC, id DESC LIMIT ?"
+            args.append(want)
+            rows = []
+            with contextlib.suppress(Exception):
+                db = mu.state_db_connect()
+                rows = [{"at": r["ts"], "kind": r["kind"], "instance": r["target"],
+                         "detail": r["detail"]} for r in db.execute(sql, tuple(args))]
+                db.close()
+            return 200, {"events": rows, "total": len(rows)}
         if name == "instance_logs":
             if groups[0] not in st["instances"]:
                 return 404, {"error": "no such instance", "instance": groups[0]}

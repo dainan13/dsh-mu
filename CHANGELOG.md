@@ -1,3 +1,47 @@
+## 1.9.342（状态收敛 + 升级/开机自恢复 + 客户机 135 上线；1.9.278 起累计）
+
+本轮跨越 1.9.278 → 1.9.342，集中在四件事：状态单一所有者、升级与开机的自恢复、
+客户机 135 升级并迁移到 platform 直管、内存回收。
+
+**状态收敛（docs/30）**
+
+- sqlite 成为唯一状态库：新增 `instances_state` / `instance_runtime` / `instance_events` /
+  `extensions_state` / `ext_runtime` / `ext_events`；`instances/<name>/state.json`、
+  `platform-supervisor` 标记、`/run/dsh-mu/watchdog.json` 全部下线 ✓
+- 意图与事实分离：`desired_state` 只由控制面写；启动失败只记事件，不再把它改成 `failed`
+  （否则 watchdog 会当成"不该跑"而永不重试 ✓ 客户机实测踩到）
+- 读路径统一切到 sqlite：`instance status`、admin 实例行、doctor 三方一致检查、watchdog；
+  `last_restart_at` 单值字段由 `instance_events` 取代；`events` 一次性导入 sqlite
+- 新增 `dsh-muctl state-dump`（文件 vs 库差异，只读）；
+  doctor 新增「状态写者是否一致」与「平台直管实例状态是否一致」
+- platform 用 sqlite、openrc 用 cgroup/端口判定（`cell_state` 统一走 `instance_desired()`），
+  避免未迁移机器显示"stopped 但端口在听" ✗
+
+**升级与开机自恢复（docs/31）**
+
+- `ensure_admin_fresh()`：升级后可靠替换 admin 进程（flock 串行 → 停/pkill/等端口/重试/直接拉起）
+- 运行时开机挂载：注册 `dsh-muctl runtime`（此前单元调用的子命令根本不存在 ✗）；
+  挂载不再信任 loop 探测，先真试 `mount -o loop`
+- 出网规则开机装载：新增 `dsh-muctl egress restore` + `dsh-mu-egress` 单元（重试到表装上）+
+  watchdog 自愈；修掉"policy=no-intranet 但 nft 表不存在"的安全假象 ✗
+- 批量拉起限流：`INSTANCE_START_RATE_N`（默认 2）/ `INSTANCE_START_RATE_WINDOW`（默认 10s），
+  只限速不串行等待
+- 内存：`MEM_RECLAIM_FREE_MB`（默认 400）+ `dsh-muctl memory [--reclaim]`；
+  135 实测页缓存 3.7GB → 0.58GB，PVE 面板 86.71% → 52.51%，实例全程 running
+- `dsh-muctl tls renew`：有 certbot/acme.sh 就续期，否则打印正确步骤（原提示的该命令不存在 ✗）
+
+**客户机 135**
+
+- 1.9.285 → 1.9.342；12 个实例 + smb/ssh 扩展全部迁移到 platform 直管（单元残留 0）
+- 迁移 bug：只写 state.json 的 supervisor 会被 sqlite 旧值覆盖 → 迁移/回滚同时写 sqlite（1.9.341）
+- 清理 9 个孤儿 broker 进程；内存 4159 → 3499 MB；doctor 96 PASS / 0 FAIL（唯一 WARN 为证书到期）
+
+**验证**
+
+- .70：3 次 `reboot`，squashfs/nft/实例/扩展全部自动就位，doctor 0 FAIL
+- .61：3 次 `reboot`，10/10 实例自动恢复；强杀后 watchdog 拉起并记录事件
+- 135：12/12 running，`state-dump` 差异 0，`nft` 10+2 条规则，doctor 0 FAIL
+
 ## 0.83.2（copilot 机制就绪：第二凭据 + 换 token + 刷新；待权益验证）
 
 - github-copilot 没有静态 API key ✓ 它的可用凭据是"由长期 GitHub 凭据换来的短时 token" ✓。

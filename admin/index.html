@@ -4508,8 +4508,15 @@ function wireDoctorBadge(summary) {
         <td><div class="cell-main"><span class="strong">${esc(r.name)}</span>${r.orphan ? '<span class="badge err sm">未绑定用户</span>' : ''}${busy ? '<span class="badge warn sm">正在使用</span>' : ''}${failureBadge(r)}</div>
             <div class="cell-stack"><span class="s">${esc(r.user)}</span>${restartNote(r)}</div></td>
         <td class="rt-col"><span class="row" style="gap:6px;align-items:center;flex-wrap:nowrap">
-            <span class="mono" style="font-size:12px" title="实例配置里的运行时；改动在重启后生效">${esc(r.runtime_next || r.runtime_effective || '—')}</span>
-            <span class="faint" style="font-size:11px;flex:0 0 auto">${r.runtime ? '指定' : '默认'}</span>
+            <span class="mono" style="font-size:12px" title="实际在跑的运行时（来自运行中的进程/conf 解析）">${esc(r.runtime_running || r.runtime_next || '—')}</span>
+            ${(() => {
+              const next = r.runtime_next || '';
+              const used = r.runtime_running || '';
+              if (next && used && next !== used) {
+                return `<span class="badge warn sm" title="配置已改为 ${esc(next)}，重启实例后生效">待重启 → ${esc(next)}</span>`;
+              }
+              return `<span class="faint" style="font-size:11px;flex:0 0 auto">${r.runtime ? '指定' : '默认'}</span>`;
+            })()}
           </span></td>
         <td class="num mono">${esc(r.port)}</td>
         <td class="col-state">${badge(r.state === 'running' ? 'mono ok' : (r.live ? 'mono warn' : 'mono'), r.state)}${(r.live && r.state !== 'running') ? '<span class="badge warn sm" title="openrc 记录的 state 与端口实测不一致：进程在跑，但 service 没认领（重启一次即可对齐）">仍在监听</span>' : ''}</td>

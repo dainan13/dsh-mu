@@ -132,6 +132,13 @@ CONF_SCHEMA: list[tuple[str, str, str, object, str]] = [
      "网关 nginx 监听端口"),
     ("INSTANCE_EGRESS", "instance_egress", "str", "no-intranet",
      "实例出网策略：open（不限制）/ no-intranet（禁内网，默认）/ allowlist（只允许白名单）"),
+    ("MEM_RECLAIM_FREE_MB", "mem_reclaim_free_mb", "int", 400,
+     "客户机可用内存低于这个值时，平台自动回收一次页缓存（0 = 关闭；默认 400MB）。"
+     "PVE 等虚拟化平台按'客户机占用的物理页'统计，页缓存会让主机看起来接近满载"),
+    ("INSTANCE_START_RATE_N", "instance_start_rate_n", "int", 2,
+     "开机恢复/批量拉起时，每个时间窗内最多同时启动多少台实例（默认 2）"),
+    ("INSTANCE_START_RATE_WINDOW", "instance_start_rate_window", "int", 10,
+     "上面那个时间窗的秒数（默认 10 秒）"),
     ("INSTANCE_EGRESS_ALLOW", "instance_egress_allow", "str", "",
      "白名单/豁免：逗号分隔的 ip 或 cidr，可带 :端口（如 10.1.2.3:443,192.168.5.0/24:5432）"),
     ("HIDE_BUILTIN_DEEPSEEK", "hide_builtin_deepseek", "bool", True,
@@ -981,6 +988,18 @@ def audit_state_change(st: dict) -> None:
 def save_state(st: dict):
     st["updated_at"] = int(time.time())
     st["schema"] = st.get("schema", STATE_SCHEMA)
+    # P3/P4 清理：instances 里的旧运行态字段不再作为事实来源。
+    #   · state / started_at 由 sqlite 投影成派生缓存（兼容尚未切换的读取点）
+    #   · last_restart_*、restarts 由 instance_events 取代 → 删除
+    with contextlib.suppress(Exception):
+        for _n, _i in (st.get("instances") or {}).items():
+            _row = state_db_instance(_n) or {}
+            _pid = int(_row.get("rt_pid") or 0)
+            _i["state"] = "running" if _pid else "stopped"
+            _i["started_at"] = int(_row.get("rt_started_at") or 0)
+            for _k in ("last_restart_at", "last_restart_reason", "restarts"):
+                _i.pop(_k, None)
+    st.pop("events", None)          # 已导入 sqlite events（kv: events_migrated）
     # Configuration lives in dsh-mu.conf, never in the state file.
     data = {k: v for k, v in st.items() if k != "config"}
     audit_state_change(st)
@@ -990,6 +1009,18 @@ def save_state(st: dict):
     #   · 之前 save_state 也抢锁，批量操作（10 台实例的 sync）互相排队 → 出现
     #     "state lock busy for 20s" 并降级写，日志噪音大且掩盖真正的问题 ✗
     atomic_write(STATE_PATH, json.dumps(data, indent=2, sort_keys=True) + "\n", mode=0o600)
+    # P1 影子写：把实例的配置与意图同步进 sqlite（失败只告警，不影响主流程）
+    with contextlib.suppress(Exception):
+        for _name, _inst in ((st.get("instances") or {}).items()):
+            _rec = read_instance_state(_name)
+            state_db_upsert_instance(
+                _name,
+                user=_inst.get("user") or "",
+                port=int(_inst.get("port") or 0),
+                supervisor=instance_supervisor_mode(st, _name),
+                desired_state=_rec.get("expected") or _inst.get("state") or "stopped",
+                runtime_next=(_inst.get("runtime") or runtime_default_id() or ""),
+            )
 
 
 def secret_key() -> bytes:
@@ -1279,6 +1310,19 @@ stop_post() {
 
 
 def render_service(st: dict, name: str):
+    # P0：platform 模式下实例不由 openrc 管，单元必须不存在（否则 supervise 会与平台抢着启动）
+    if instance_supervisor_mode(st, name) == "platform":
+        unit = f"/etc/init.d/dsh-mu-{name}"
+        if os.path.exists(unit):
+            run(["/sbin/rc-service", f"dsh-mu-{name}", "stop"], check=False, capture=True)
+            run(["/sbin/rc-service", f"dsh-mu-{name}", "zap"], check=False, capture=True)
+            with contextlib.suppress(OSError):
+                os.unlink(unit)
+            run(["/sbin/rc-update", "del", f"dsh-mu-{name}", "default"], check=False, capture=True)
+            info(f"{name}: removed openrc unit (platform supervisor)")
+        with contextlib.suppress(Exception):
+            write_instance_state(name, expected=read_instance_state(name).get("expected") or "stopped")
+        return
     base = f"{INSTANCES_DIR}/{name}"
     text = (INIT_TEMPLATE.replace("@NAME@", name)
                        .replace("@JAIL@", JAIL)
@@ -1865,6 +1909,10 @@ def render_egress_rules(st: dict) -> str:
     lines = ["table inet dshmu {", "\tchain egress {",
              "\t\ttype filter hook output priority 0; policy accept;"]
     for name, manifest in sorted(ext_registered().items()):
+        # 系统级扩展（service.kind=system）不在 dsh-mu-ext/<name> cgroup 里：
+        # 引用不存在的 cgroup 会让 nft 整表加载失败（"cgroupv2 path fails"）✗
+        if str(((manifest.get("service") or {}).get("kind")) or "jail") == "system":
+            continue
         lines.append(f'\t\tsocket cgroupv2 level 2 "dsh-mu-ext/{name}" jump ext_{name}')
     for name, _policy, _allow in enforced:
         lines.append(f'\t\tsocket cgroupv2 level 2 "dsh-mu/{name}" jump {_nft_chain(name)}')
@@ -1915,6 +1963,48 @@ def render_egress_rules(st: dict) -> str:
 
 def nft_available() -> bool:
     return bool(run(["sh", "-c", "command -v nft"], check=False, capture=True).stdout.strip())
+
+
+def render_egress_service() -> str:
+    """开机装载出网规则（nft 表不跨重启，之前重启后实例实际上不受限 ✗）"""
+    return """#!/sbin/openrc-run
+description="dsh-mu egress rules (nftables per-instance policy)"
+
+depend() {
+\tneed localmount dsh-mu-cgroup
+\tafter dsh-mu-cgroup
+\tafter dsh-mu-instances
+}
+
+start() {
+\tebegin "Loading dsh-mu egress rules"
+\t# 开机时 cgroup 可能还没建好，nft 引用不存在的 cgroup 会整表失败 →
+\t# 重试直到表真的装上（最多 5 分钟），不再依赖启动顺序
+\ti=0
+\twhile [ $i -lt 30 ]; do
+\t\tdsh-muctl egress restore >/dev/null 2>&1 || true
+\t\tif nft list tables 2>/dev/null | grep -q dshmu; then
+\t\t\teend
+\t\t\treturn 0
+\t\tfi
+\t\ti=$((i+1))
+\t\tsleep 10
+\tdone
+\tend
+\treturn 0
+}
+"""
+
+
+def ensure_egress_service() -> None:
+    path = "/etc/init.d/dsh-mu-egress"
+    text = render_egress_service()
+    cur = read_text(path) or ""
+    if cur != text:
+        atomic_write(path, text, mode=0o755)
+    run(["/sbin/rc-update", "add", "dsh-mu-egress", "default"], check=False, capture=True)
+    if not _port_open(0):
+        pass
 
 
 def apply_egress(st: dict, quiet: bool = True) -> dict:
@@ -2086,32 +2176,32 @@ def sync_all(st: dict):
             info(f"admin backend: pid {code_stale} predates {os.path.basename('/usr/local/sbin/dsh-mud')}"
                  f" — restarting it")
             stale_owner = True
-        if stale_owner:
-            info(f"admin backend: port {port_now} is held by {owners} (not supervised) — reclaiming")
-            ensure_port_free(port_now)
-            run(["/sbin/rc-service", "dsh-mud", "zap"], check=False, capture=True)
-            run(["/sbin/rc-service", "dsh-mud", "start"], check=False)
-            time.sleep(1.5)
+        # 只有"端口被旧代码进程占着"才回收；ensure_admin_fresh 直接拉起的新进程
+        # 不在 openrc 子进程列表里，不能因此再重启一次（实测会多一次无谓重启）
+        if stale_owner and (code_stale or not children):
+            ensure_admin_fresh(
+                f"端口 {port_now} 被{'旧代码' if code_stale else '非监管'}进程占用 → 重新拉起")
         if "started" not in ((probe.stdout or "") + (probe.stderr or "")):
-            info("admin backend: not running → starting it")
-            ensure_port_free(admin_port(), keep=service_child_pids("dsh-mud"))
-            run(["/sbin/rc-service", "dsh-mud", "start"], check=False)
-            time.sleep(1.0)
+            ensure_admin_fresh("admin 未在运行 → 拉起")
     with contextlib.suppress(Exception):
-        if stale_admin_code():
-            info("admin backend: code changed → restarting dsh-mud")
-            run(["/sbin/rc-service", "dsh-mud", "restart"], check=False)
-            mark_admin_restarted()
+        if stale_admin_code() or admin_is_stale():
+            ensure_admin_fresh("代码已更新 → 换成新进程")
         else:
             restart_admin_if_stale()
     with contextlib.suppress(Exception):
         cfg_logs = st.get("config", {})
         rotate_logs(max_mb=int(cfg_logs.get("log_max_mb", DEFAULT_LOG_MAX_MB) or DEFAULT_LOG_MAX_MB),
                     keep=int(cfg_logs.get("log_keep", DEFAULT_LOG_KEEP) or DEFAULT_LOG_KEEP))
+    with contextlib.suppress(Exception):
+        for _n in (st.get("instances") or {}):
+            if instance_supervisor_mode(st, _n) != "platform":
+                state_db_upsert_instance(_n, desired_state=instance_desired(_n))
     ensure_instance_autostart(st)
     with contextlib.suppress(Exception):
         render_watchdog_service()
     apply_egress(st)
+    with contextlib.suppress(Exception):
+        ensure_egress_service()
     render_gateway(st)
     # 无论走哪条路径，sync 之后 lua 都已经是"当前版本"✓ 记录时间戳 ✓
     # （以前只在执行了 reload 时才记 ✗ 于是 doctor 永远报 stale ✗）
@@ -3259,19 +3349,63 @@ def logs_usage(st: dict | None = None) -> dict:
 EVENTS_KEEP = 200
 
 
+def instance_desired(name: str) -> str:
+    """实例的期望状态。
+
+    platform：sqlite instances_state.desired_state 是唯一来源
+    openrc  ：平台不替它记账，用"cgroup 有没有进程 / 端口在不在听"判断
+              （openrc 实例的 desired 行可能是历史遗留的 stopped，不能当权威）
+    """
+    st = load_state()
+    mode = instance_supervisor_mode(st, name)
+    if mode == "platform":
+        row = state_db_instance(name)
+        if row:
+            return str(row.get("desired_state") or "stopped")
+        return "running" if (st["instances"].get(name) or {}).get("state") == "running" else "stopped"
+    port = int((st["instances"].get(name) or {}).get("port") or 0)
+    procs = (read_text(f"/sys/fs/cgroup/dsh-mu/{name}/cgroup.procs") or "").split()
+    if procs or (port and _port_open(port)):
+        return "running"
+    return "running" if (st["instances"].get(name) or {}).get("state") == "running" else "stopped"
+
+
+def migrate_events_to_sqlite() -> int:
+    """P4：把平台 state.json 里的 events（最多 200 条）一次性导入 sqlite events 表。"""
+    if state_kv_get("events_migrated"):
+        return 0
+    st = load_state()
+    rows = list(st.get("events") or [])
+    n = 0
+    with contextlib.suppress(Exception):
+        db = state_db_connect()
+        for ev in rows:
+            db.execute("INSERT INTO events (ts, user, kind, target, detail) VALUES (?,?,?,?,?)",
+                       (int(ev.get("at") or 0), "", str(ev.get("kind") or ""),
+                        str(ev.get("instance") or ""), str(ev.get("detail") or "")[:400]))
+            n += 1
+        db.commit()
+        db.close()
+    state_kv_set("events_migrated", True)
+    return n
+
+
 def record_event(st: dict, kind: str, name: str = "", detail: str = "") -> None:
     """在 state 里维护一条滚动事件流（最近 200 条 ✓）。
 
     以前"谁在什么时候重启了这台、为什么"只能翻日志 ✗
     事件流是给页面用的结构化历史（和 append_lifecycle 的文本日志互补）。
     """
+    # P4：events 只写 sqlite（state.json 里那份已导入并冻结，不再追加）
     with contextlib.suppress(Exception):
-        with state_transaction() as tx:
-            events = tx.setdefault("events", [])
-            events.append({"at": int(time.time()), "kind": kind,
-                           "instance": name, "detail": detail[:400]})
-            if len(events) > EVENTS_KEEP:
-                del events[:-EVENTS_KEEP]
+        pass
+    # 结构化事件进 sqlite（唯一来源）
+    with contextlib.suppress(Exception):
+        db = state_db_connect()
+        db.execute("INSERT INTO events (ts, user, kind, target, detail) VALUES (?,?,?,?,?)",
+                   (int(time.time()), "", kind, name or "", detail[:400]))
+        db.commit()
+        db.close()
 
 
 def admin_port() -> int:
@@ -3411,14 +3545,17 @@ def instance_drift(st: dict, name: str) -> dict:
     patch_mtime = newest_mtime([f"{prof_dir}/cordis.patch.yml", f"{home}/.dsh-mu-provider.yml",
                                 f"{prof_dir}/package.json"])
     out["items"]["patch"] = newer(patch_mtime)
+    # 客户端插件在页面加载时装配 → 改文件不等于"必须重启"；
+    # 含服务端能力的插件才需要重启，但那无法从目录 mtime 判断。
     out["items"]["plugins"] = newer(newest_mtime([BUNDLED_PLUGINS_DIR])) or just_installed
+    out["soft"] = ["plugins"] if out["items"]["plugins"] else []
     out["items"]["probe"] = newer(newest_mtime([f"{LIB}/probe"])) or just_installed
     running_id = instance_running_runtime(name) or ""
     want_id = instance_conf_runtime(name) or resolve_instance_runtime(name) or ""
     out["items"]["runtime"] = bool(want_id) and bool(running_id) and running_id != want_id
     out["items"]["running_id"] = running_id
     out["items"]["want_id"] = want_id
-    out["needs_restart"] = any(bool(out["items"][k]) for k in ("patch", "plugins", "probe", "runtime"))
+    out["needs_restart"] = any(bool(out["items"][k]) for k in ("patch", "probe", "runtime"))
     return out
 
 
@@ -3564,6 +3701,143 @@ def append_lifecycle(name: str, message: str) -> None:
         pass
 
 
+# ── P0：平台直管实例生命周期（docs/29）────────────────────────────────
+def instance_state_path(name: str) -> str:
+    return f"{INSTANCES_DIR}/{name}/state.json"
+
+
+def read_instance_state(name: str) -> dict:
+    """P3：运行态从 sqlite 读（instances_state.desired_state + instance_runtime）。
+
+    迁移期兜底：sqlite 没有该实例的行时，仍读旧的 instances/<name>/state.json。
+    """
+    row = state_db_instance(name)
+    if row:
+        pid = int(row.get("rt_pid") or 0)
+        live = bool(row.get("rt_live"))
+        return {
+            "expected": str(row.get("desired_state") or "stopped"),
+            "pid": pid,
+            "started_at": int(row.get("rt_started_at") or 0),
+            "runtime": str(row.get("rt_runtime_used") or ""),
+            "live": live,
+            "pid1_alive": bool(pid),
+            "updated_at": int(row.get("rt_updated_at") or row.get("updated_at") or 0),
+        }
+    with contextlib.suppress(Exception):
+        return json.loads(read_text(instance_state_path(name)) or "{}") or {}
+    return {}
+
+
+def write_instance_state(name: str, **fields) -> dict:
+    doc = read_instance_state(name)
+    doc.update(fields)
+    doc["updated_at"] = int(time.time())
+    # P3：运行态只写 sqlite；旧的 instances/<name>/state.json 删除（不再有第二份）
+    with contextlib.suppress(Exception):
+        state_db_write_runtime(name, pid=int(doc.get("pid") or 0),
+                               started_at=int(doc.get("started_at") or 0),
+                               runtime_used=str(doc.get("runtime") or ""),
+                               live=bool(doc.get("live")))
+    with contextlib.suppress(Exception):
+        if doc.get("expected"):
+            state_db_upsert_instance(name, desired_state=str(doc["expected"]))
+    with contextlib.suppress(OSError):
+        if os.path.exists(instance_state_path(name)):
+            os.unlink(instance_state_path(name))
+    return doc
+
+
+def instance_supervisor_mode(st: dict, name: str) -> str:
+    """openrc（默认，兼容）| platform（P0 新路径）。
+
+    存在**实例字段**上而不是全局 config：config 的键是被白名单管理的，
+    写进去会被丢弃（.70 实测：save_state 后读不回来）✗
+    """
+    # P3：模式以 sqlite 为准（instances_state.supervisor），state.json 字段迁移期兜底
+    with contextlib.suppress(Exception):
+        db = state_db_connect()
+        row = db.execute("SELECT supervisor FROM instances_state WHERE name=?", (name,)).fetchone()
+        db.close()
+        if row and str(row["supervisor"] or "").strip():
+            return str(row["supervisor"]).strip()
+    inst = (st.get("instances") or {}).get(name) or {}
+    return str(inst.get("supervisor") or "openrc").strip() or "openrc"
+
+
+def spawn_instance_direct(name: str) -> int:
+    """平台直接 fork jail（不经 openrc）。返回子进程 pid。"""
+    unit = ["/usr/local/sbin/dsh-mu-jail", name]
+    out = open(f"{LOGS}/{name}.log", "ab", buffering=0)
+    err = open(f"{LOGS}/{name}.err.log", "ab", buffering=0)
+    proc = subprocess.Popen(unit, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
+                            start_new_session=True, close_fds=True)
+    return int(proc.pid)
+
+
+def start_instance_platform(st: dict, name: str, timeout: float = 900.0) -> bool:
+    """P0 start：cgroup 先清干净 → 平台 fork → 等端口 → 写 state.json"""
+    unit = f"dsh-mu-{name}"
+    unit_path = f"/etc/init.d/dsh-mu-{name}"
+    # 单元必须不存在：否则 supervise-daemon 会与平台各拉一次（M1 实测踩到）✗
+    if os.path.exists(unit_path):
+        run(["/sbin/rc-service", unit, "stop"], check=False, capture=True)
+        run(["/sbin/rc-service", unit, "zap"], check=False, capture=True)
+        with contextlib.suppress(OSError):
+            os.unlink(unit_path)
+        run(["/sbin/rc-update", "del", unit, "default"], check=False, capture=True)
+    with contextlib.suppress(Exception):
+        if len(stale_supervisors(unit)) > 1:
+            reap_service_supervisors(unit, int((st["instances"][name] or {}).get("port") or 0))
+    cell_stop_instance(name)          # 等 cgroup populated=0（真没了）
+    if os.path.exists(f"/run/dsh-mu-{name}.pid"):
+        with contextlib.suppress(OSError):
+            os.unlink(f"/run/dsh-mu-{name}.pid")
+    state_db_upsert_instance(name, supervisor="platform")    # P3：模式在 sqlite
+    # 意图由控制面在调用前写入（desired_state=running）；这里只记录观测事实，
+    # 失败时**不把 desired_state 改成 failed** —— 否则 watchdog 会当成"不该跑"而放弃重试
+    state_db_upsert_instance(name, supervisor="platform", desired_state="running")
+    pid = spawn_instance_direct(name)
+    try:
+        write_instance_state(name, pid=pid, started_at=int(time.time()),
+                             runtime=str(instance_conf_runtime(name) or ""))
+    except Exception as exc:
+        warn(f"{name}: 写运行态失败：{exc}")
+    # 先等进程真的进了 cgroup（比盲等端口更能区分"没起来"和"起得慢"）
+    for _ in range(20):
+        if (read_text(f"/sys/fs/cgroup/dsh-mu/{name}/cgroup.procs") or "").strip():
+            break
+        time.sleep(0.5)
+    wait_s = float((st.get("config") or {}).get("start_wait_s", 120) or 120)
+    wait_s = min(wait_s, float(timeout))
+    ok = wait_listening(name, timeout=wait_s)
+    write_instance_state(name, pid=pid, live=bool(ok), pid1_alive=bool(pid))
+    if not ok:
+        # 只记录失败事实；意图保持 running，watchdog 会按退避重试
+        state_db_append_event(name, "start-failed", "platform",
+                              "启动后端口未就绪（意图仍为 running，watchdog 会重试）")
+    else:
+        # 实例起来后再刷一次出网规则：开机时 cgroup 可能还不存在，nft 会整表失败
+        with contextlib.suppress(Exception):
+            st2 = load_state()
+            if any(instance_egress(st2, n)[0] != "open" for n in (st2.get("instances") or {})):
+                apply_egress(st2, quiet=True)
+    return ok
+
+
+def stop_instance_platform(name: str, timeout: float = 20.0) -> bool:
+    """P0 stop：cgroup.kill → 等 populated=0 → 清 pid（不碰 openrc 记账）"""
+    cell_stop_instance(name)
+    with contextlib.suppress(Exception):
+        run(["/sbin/rc-service", f"dsh-mu-{name}", "zap"], check=False, capture=True)
+    with contextlib.suppress(OSError):
+        os.unlink(f"{INSTANCES_DIR}/{name}/platform-supervisor")
+    rec = read_instance_state(name)
+    write_instance_state(name, pid=0, expected="stopped", live=False,
+                         restarts=list(rec.get("restarts") or []))
+    return True
+
+
 def start_instance(st: dict, name: str, timeout: float = 900.0):
     inst = st["instances"][name]
     ensure_owner(st, name)
@@ -3576,6 +3850,12 @@ def start_instance(st: dict, name: str, timeout: float = 900.0):
     with contextlib.suppress(Exception):
         for change in reconcile_protected_plugins(st, name):
             info(f"{name}: {change}")
+    # 平台插件的最终形态：node_modules 下的真实目录（不归 pnpm 管），
+    # 这样用户用插件市场安装任何东西都不会把它们冲掉 ✓
+    with contextlib.suppress(Exception):
+        moved = materialize_platform_plugins(name)
+        if moved:
+            info(f"{name}: materialized platform plugin(s): {', '.join(moved)}")
     # 声明了但文件不在了的 bundle 会让 DSH 在绑端口前退出 ✗ 启动前清掉 ✓
     with contextlib.suppress(Exception):
         for change in prune_stale_bundles(st, name):
@@ -3590,7 +3870,13 @@ def start_instance(st: dict, name: str, timeout: float = 900.0):
     # 语义：start_instance = "让它现在就跑的是最新代码"
     # 实现改用 cgroup：先把旧的杀干净（等 populated=0 + 清端口 + 清记账），
     # 再 start ✓ —— 不再依赖 openrc 的 started 记账（它会与事实不符 ✗）
-    if os.path.isdir(f"/sys/fs/cgroup/dsh-mu/{name}"):
+    mode = instance_supervisor_mode(st, name)
+    if mode == "platform":
+        state_db_upsert_instance(name, desired_state="running")   # 控制面写意图
+        ok0 = start_instance_platform(st, name, timeout=timeout)
+        if not ok0:
+            warn(f"{name}: 平台直管启动后端口未就绪（见 /var/log/dsh-mu/{name}.err.log）")
+    elif os.path.isdir(f"/sys/fs/cgroup/dsh-mu/{name}"):
         cell_stop_instance(name)
         cell_start_instance(name)
     else:
@@ -3607,6 +3893,8 @@ def start_instance(st: dict, name: str, timeout: float = 900.0):
         wait_s = min(wait_s, float(timeout))
         if wait_listening(name, timeout=wait_s):
             append_lifecycle(name, f"port bound after {time.time() - started:.1f}s")
+            with contextlib.suppress(Exception):
+                update_instance_fields(name, runtime_used=resolve_instance_runtime(name))
             refresh_cookie(st, name, timeout=timeout)
         else:
             diag = diagnose_instance(name)
@@ -3619,6 +3907,9 @@ def start_instance(st: dict, name: str, timeout: float = 900.0):
 
 
 def stop_instance(st: dict, name: str, mark: bool = True):
+    if instance_supervisor_mode(st, name) == "platform":
+        with contextlib.suppress(OSError):
+            os.unlink(f"{INSTANCES_DIR}/{name}/platform-supervisor")
     append_lifecycle(name, "stop requested")
     record_event(st, "instance.stop", name, "requested")
     # state 的写入走原子字段更新（并发时不会覆盖其它实例 ✗）
@@ -6035,8 +6326,8 @@ def record_restart_reason(st: dict, name: str, reason: str) -> None:
     inst = (st.get("instances") or {}).get(name)
     if inst is None:
         return
-    inst["last_restart_reason"] = reason[:300]
-    inst["last_restart_at"] = int(time.time())
+    # P3：最近自动重启只存 sqlite 的 instance_events（不再维护 state.json 的单值字段）
+    state_db_append_event(name, "watchdog-restart", "watchdog", reason)
     with contextlib.suppress(Exception):
         save_state(st)
 
@@ -6271,6 +6562,321 @@ def instance_repair(name: str, restart: bool = False) -> dict:
             "unresolved_bundles": missing, "restarted": restarted}
 
 
+# ── P0/M4：jail 型扩展的平台直管（与实例同一套思路）──────────────────
+def ext_marker_path(name: str) -> str:
+    return f"/var/lib/dsh-mu/extensions/{name}/platform-supervisor"
+
+
+def ext_platform_mode(name: str) -> bool:
+    """P3：扩展的 supervisor 模式存在 sqlite（extensions_state.supervisor）"""
+    with contextlib.suppress(Exception):
+        db = state_db_connect()
+        row = db.execute("SELECT supervisor FROM extensions_state WHERE name=?", (name,)).fetchone()
+        db.close()
+        if row:
+            return str(row["supervisor"]) == "platform"
+    return os.path.exists(ext_marker_path(name))     # 迁移期兜底
+
+
+def ext_set_supervisor(name: str, mode: str) -> None:
+    with contextlib.suppress(Exception):
+        db = state_db_connect()
+        db.execute("""INSERT INTO extensions_state (name, kind, supervisor, enabled, updated_at)
+                      VALUES (?,?,?,?,?)
+                      ON CONFLICT(name) DO UPDATE SET supervisor=excluded.supervisor,
+                                                     updated_at=excluded.updated_at""",
+                   (name, "jail", mode, 1, int(time.time())))
+        db.commit()
+        db.close()
+
+
+def spawn_ext_direct(name: str, manifest: dict) -> int:
+    entry = str(((manifest.get("service") or {}).get("entry") or "/opt/ext/dsh-mu-broker"))
+    cmd = [JAIL, "--conf", ext_jail_conf(name), f"ext-{name}", "--", entry]
+    out = open(f"{LOGS}/ext-{name}.log", "ab", buffering=0)
+    err = open(f"{LOGS}/ext-{name}.err.log", "ab", buffering=0)
+    proc = subprocess.Popen(cmd, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
+                            start_new_session=True, close_fds=True)
+    return int(proc.pid)
+
+
+def start_ext_platform(name: str, wait: float = 30.0) -> bool:
+    """平台直管启动扩展：清单元 → 清 cgroup → fork jail → 等 socket/端口"""
+    st = load_state()
+    manifests = ext_manifests()
+    manifest = manifests.get(name)
+    if not manifest:
+        return False
+    unit = f"dsh-mu-ext-{name}"
+    if os.path.exists(ext_service(name)):
+        run(["/sbin/rc-service", unit, "stop"], check=False, capture=True)
+        run(["/sbin/rc-service", unit, "zap"], check=False, capture=True)
+        with contextlib.suppress(OSError):
+            os.unlink(ext_service(name))
+        run(["/sbin/rc-update", "del", unit, "default"], check=False, capture=True)
+    with contextlib.suppress(Exception):
+        ext_reap_cgroup(name)
+    ext_set_supervisor(name, "platform")      # P3：模式存 sqlite
+    pid = spawn_ext_direct(name, manifest)
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        if ext_status(name) in ("running", "unsupervised"):
+            return True
+        time.sleep(1.0)
+    return ext_status(name) in ("running", "unsupervised")
+
+
+def stop_ext_platform(name: str) -> None:
+    """停扩展进程，但保留 sqlite 里的 supervisor 模式（模式是配置，不是运行态）"""
+    with contextlib.suppress(Exception):
+        ext_reap_cgroup(name)
+    with contextlib.suppress(OSError):
+        os.unlink(ext_marker_path(name))     # 迁移期：清掉旧标记
+
+
+def cmd_instance_migrate_supervisor(args):
+    """M3：把实例从 openrc 迁到平台直管（默认 dry-run）
+
+    每一步都可回滚：设置 supervisor=platform（不删数据）→ 删单元 → 停/起一次。
+    迁移是**幂等**的：已经迁移过的实例会被跳过。
+    """
+    st = load_state()
+    names = list(getattr(args, "names", None) or sorted(st["instances"]))
+    apply = bool(getattr(args, "apply", False))
+    legacy = bool(getattr(args, "legacy", False))
+    if legacy:
+        # 回滚到 openrc：删掉实例的 supervisor 字段 → sync 重建单元 → 重启
+        done = []
+        for name in names:
+            inst = st["instances"].get(name)
+            if not inst:
+                continue
+            if apply:
+                inst.pop("supervisor", None)
+                save_state(st)
+                with contextlib.suppress(Exception):
+                    state_db_upsert_instance(name, supervisor="openrc")
+                with contextlib.suppress(OSError):
+                    os.unlink(f"{INSTANCES_DIR}/{name}/platform-supervisor")
+                render_service(load_state(), name)
+                run(["/sbin/rc-service", f"dsh-mu-{name}", "zap"], check=False, capture=True)
+                run(["/sbin/rc-service", f"dsh-mu-{name}", "start"], check=False)
+                done.append(name)
+            else:
+                done.append(name)
+        info(("已回滚到 openrc：" if apply else "dry-run：将回滚到 openrc：") + ", ".join(done))
+        if not apply:
+            info("加 --apply 执行（每台会重启一次）")
+        return
+    rows = [("INSTANCE", "MODE", "UNIT", "ACTION")]
+    todo = 0
+    for name in names:
+        inst = st["instances"].get(name)
+        if not inst:
+            continue
+        mode = instance_supervisor_mode(st, name)
+        unit = os.path.exists(f"/etc/init.d/dsh-mu-{name}")
+        if mode == "platform" and not unit:
+            rows.append((name, mode, "absent", "已迁移，跳过"))
+            continue
+        todo += 1
+        if apply:
+            with contextlib.suppress(Exception):
+                update_instance_fields(name, supervisor="platform")
+            with contextlib.suppress(Exception):
+                # P3：模式以 sqlite 为准；只写 state.json 会被 instance_supervisor_mode 的
+                # sqlite 分支覆盖成旧值 → 单元被重建（135 实测踩到）
+                state_db_upsert_instance(name, supervisor="platform")
+            st2 = load_state()
+            render_service(st2, name)          # 删单元（platform 模式）
+            stop_instance(st2, name)
+            ok = True
+            with contextlib.suppress(Exception):
+                start_instance(load_state(), name, timeout=300)
+            ok = _port_open(int(inst.get("port") or 0))
+            rows.append((name, "platform", "removed", "迁移完成，端口 " + ("OK" if ok else "未就绪")))
+        else:
+            rows.append((name, mode, "present" if unit else "absent",
+                         "将设置 platform、删单元、重启一次"))
+    width = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    for r in rows:
+        print("  ".join(cell.ljust(width[i]) for i, cell in enumerate(r)))
+    if not apply:
+        info(f"dry-run：{todo} 台待迁移；加 --apply 执行（每台会重启一次）")
+    else:
+        info(f"迁移完成：{todo} 台")
+
+
+INSTANCES_INIT = """#!/sbin/openrc-run
+# generated by dsh-muctl - P0：平台直管实例的开机恢复（遍历 state.json）
+# 只负责 "期望 running 的平台直管实例/扩展"；openrc 型实例仍由它们自己的单元负责。
+name="dsh-mu platform instances"
+description="Start platform-supervised instances and extensions after boot"
+
+depend() {
+	need dsh-mu-cgroup
+	after dsh-mu-gateway dsh-mud dsh-mu-watchdog
+}
+
+start() {
+	ebegin "Starting platform-supervised instances"
+	/usr/local/sbin/dsh-muctl instance-start-platform --all || true
+	eend 0
+}
+
+stop() {
+	ebegin "Stopping platform-supervised instances"
+	/usr/local/sbin/dsh-muctl instance-stop-platform --all || true
+	eend 0
+}
+"""
+
+
+def render_instances_service(register: bool = True) -> None:
+    atomic_write("/etc/init.d/dsh-mu-instances", INSTANCES_INIT, mode=0o755)
+    if register:
+        run(["/sbin/rc-update", "add", "dsh-mu-instances", "default"], check=False,
+            capture=True)
+
+
+def instance_start_throttle(st: dict) -> None:
+    """按配置限制"每窗口最多启动 n 台"。
+
+    只看最近的启动时刻（sqlite kv 记录），不等待上一台就绪 ——
+    用户明确要求"m 秒内只启动 n 个"，不要串行等待。
+    """
+    with contextlib.suppress(Exception):
+        n = int((st.get("config") or {}).get("instance_start_rate_n", 2) or 2)
+        win = int((st.get("config") or {}).get("instance_start_rate_window", 10) or 10)
+        if n <= 0 or win <= 0:
+            return
+        now = time.time()
+        hist = [ts for ts in (state_kv_get("instance.start_times", []) or [])
+                if isinstance(ts, (int, float)) and now - ts < win]
+        if len(hist) >= n:
+            wait = win - (now - min(hist)) + 0.05
+            if wait > 0:
+                info(f"instance start: 限速（{win}s 内最多 {n} 台）→ 等待 {wait:.0f}s")
+                time.sleep(wait)
+            now = time.time()
+            hist = [ts for ts in hist if now - ts < win]
+        hist.append(now)
+        state_kv_set("instance.start_times", hist[-20:])
+
+
+def cmd_instance_start_platform(args):
+    """开机恢复/批量拉起：只处理 platform 模式的实例与扩展（幂等）"""
+    st = load_state()
+    names = list(getattr(args, "names", None) or sorted(st["instances"]))
+    if getattr(args, "all", False):
+        names = sorted(st["instances"])
+    done, skipped, failed = [], [], []
+    for name in names:
+        if instance_supervisor_mode(st, name) != "platform":
+            skipped.append(name)
+            continue
+        port = int((st["instances"][name] or {}).get("port") or 0)
+        if port and _port_open(port):
+            skipped.append(name)
+            continue
+        try:
+            _st = load_state()
+            instance_start_throttle(_st)
+            start_instance(_st, name, timeout=300)
+            failed.append(name) if not _port_open(port) else done.append(name)
+        except Exception:  # noqa: BLE001
+            failed.append(name)
+    for ext_name in sorted(ext_manifests()):
+        if not ext_platform_mode(ext_name):
+            continue
+        if ext_status(ext_name) in ("running", "unsupervised"):
+            skipped.append(f"ext-{ext_name}")
+            continue
+        failed.append(f"ext-{ext_name}") if not start_ext_platform(ext_name) \
+            else done.append(f"ext-{ext_name}")
+    info(f"platform start: done={done or '-'} skipped={len(skipped)} failed={failed or '-'}")
+
+
+def cmd_instance_stop_platform(args):
+    st = load_state()
+    names = list(getattr(args, "names", None) or sorted(st["instances"]))
+    if getattr(args, "all", False):
+        names = sorted(st["instances"])
+    stopped = []
+    for name in names:
+        if instance_supervisor_mode(st, name) != "platform":
+            continue
+        stop_instance(load_state(), name)
+        stopped.append(name)
+    for ext_name in sorted(ext_manifests()):
+        if ext_platform_mode(ext_name):
+            stop_ext_platform(ext_name)
+            stopped.append(f"ext-{ext_name}")
+    info(f"platform stop: {stopped or '-'}")
+
+
+def cmd_ext_supervisor(args):
+    """M4：切换 jail 型扩展的 supervisor（platform | openrc）"""
+    name = args.name
+    if name not in ext_manifests():
+        die(f"no such extension: {name}")
+    if args.mode == "platform":
+        ext_set_supervisor(name, "platform")
+        ok = start_ext_platform(name)
+        info(f"ext {name}: platform supervisor enabled, started={'yes' if ok else 'no'}, "
+             f"unit={'gone' if not os.path.exists(ext_service(name)) else 'present'}")
+    else:
+        ext_set_supervisor(name, "openrc")
+        stop_ext_platform(name)
+        text = render_ext_service(ext_manifests()[name])
+        if text:
+            atomic_write(ext_service(name), text, mode=0o755)
+        run(["/sbin/rc-update", "add", f"dsh-mu-ext-{name}", "default"], check=False)
+        run(["/sbin/rc-service", f"dsh-mu-ext-{name}", "zap"], check=False, capture=True)
+        run(["/sbin/rc-service", f"dsh-mu-ext-{name}", "start"], check=False)
+        info(f"ext {name}: back to openrc")
+
+
+def cmd_instance_supervise_reconcile(args):
+    """P0.5：实例 supervisor 收敛（默认 dry-run，绝不重启实例）"""
+    st = load_state()
+    names = list(getattr(args, "names", None) or sorted(st["instances"]))
+    apply = bool(getattr(args, "apply", False))
+    rows = [("INSTANCE", "SUP", "OPENRC", "LIVE", "ACTION")]
+    todo = 0
+    for name in names:
+        inst = st["instances"].get(name)
+        if not inst:
+            continue
+        unit = f"dsh-mu-{name}"
+        port = int(inst.get("port") or 0)
+        sups = stale_supervisors(unit)
+        openrc = instance_status(name)
+        live = "listening" if _port_open(port) else "closed"
+        action = "-"
+        if len(sups) > 1:
+            todo += 1
+            if apply:
+                killed = reap_service_supervisors(unit, port)
+                action = f"已去重：kill {len(killed)}"
+            else:
+                action = f"将 kill {len(sups) - 1}（保留持有端口者）"
+        elif len(sups) == 0 and live == "listening":
+            action = "无 supervisor：需 instance restart"
+        elif openrc != "started" and live == "listening":
+            action = "记账不一致：需 instance restart 才能纳管"
+        rows.append((name, str(len(sups)), openrc, live, action))
+    if getattr(args, "json", False):
+        keys = [c.lower() for c in rows[0]]
+        print(json.dumps([dict(zip(keys, r)) for r in rows[1:]], indent=2, ensure_ascii=False))
+        return
+    width = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    for r in rows:
+        print("  ".join(cell.ljust(width[i]) for i, cell in enumerate(r)))
+    if not apply:
+        info(f"dry-run：{todo} 台需要去重；加 --apply 才执行（只 kill 多余 supervisor，不重启实例）")
+
+
 def cmd_instance_repair(args):
     ensure_root()
     try:
@@ -6402,7 +7008,7 @@ def cmd_instance_restart(args):
 def cmd_instance_status(args):
     st = load_state()
     names = args.names or sorted(st["instances"])
-    rows = [("INSTANCE", "USER", "PORT", "UID", "STATE", "LIVE", "SIZE(MB)")]
+    rows = [("INSTANCE", "USER", "PORT", "UID", "STATE", "LIVE", "RUNTIME", "SIZE(MB)")]
     missing = []
     for name in names:
         inst = st["instances"].get(name)
@@ -6415,10 +7021,25 @@ def cmd_instance_status(args):
         # stale ("stopped" while the port answers, or "started" while nothing runs), which is
         # exactly the signal-misalignment that made a working instance look dead. Report both:
         # STATE = openrc, SERVICE = whether the port actually answers.
-        unit = instance_status(name)
         live = "listening" if _port_open(int(inst.get("port") or 0)) else "closed"
+        # P2：状态优先读 sqlite（instances_state.desired_state + instance_runtime），
+        # 文件只作为迁移期兜底。
+        db_row = state_db_instance(name)
+        _pid = int((db_row or {}).get("rt_pid") or 0)
+        if db_row and (_pid or instance_supervisor_mode(st, name) == "platform"):
+            # 平台直管：sqlite 的 pid 是权威（端口在听 + 有 pid 才算 running）
+            state = "running" if (live == "listening" and _pid) else "stopped"
+        else:
+            # openrc 模式没有 runtime 行（平台不会替它记账）→ 用 cgroup/端口判断
+            cell = cell_state(st, name)
+            state = "running" if cell.get("state") in ("running", "not_listening",
+                                                       "starting", "orphan_listener") else "stopped"
+        used = (str(db_row.get("rt_runtime_used") or "") if db_row else "") \
+            or str(inst.get("runtime_used") or "") or resolve_instance_runtime(name)
+        expect = resolve_instance_runtime(name)
+        runtime = used + ("" if used == expect else f"（期望 {expect}，待重启）")
         rows.append((name, inst.get("user", "-"), str(inst["port"]), str(inst.get("uid", 0)),
-                     unit, live, size))
+                     state, live, runtime, size))
     if getattr(args, "json", False):
         keys = [k.lower().replace("(mb)", "_mb") for k in rows[0]]
         print(json.dumps([dict(zip(keys, r)) for r in rows[1:]], indent=2, ensure_ascii=False))
@@ -6816,7 +7437,9 @@ def cell_state(st: dict, name: str) -> dict:
     现在只是**并列展示**，用来观察 openrc 视角与 cgroup 视角会不会打架 ✓
     """
     inst = (st.get("instances") or {}).get(name) or {}
-    want_running = str(inst.get("state")) == "running"
+    # 期望状态统一走 instance_desired（platform 读 sqlite，openrc 看 cgroup/端口），
+    # 不再直接读 state.json 的 state 字段（openrc 实例里它可能是历史遗留值）
+    want_running = instance_desired(name) == "running"
     port = int(inst.get("port") or 0)
     stats = cgroup_stats(name)
     listening = bool(port) and port_in_use(port)
@@ -7282,6 +7905,17 @@ def render_ext_conf(manifest: dict) -> str:
 
 def render_ext_service(manifest: dict) -> str:
     name = manifest["name"]
+    # P0/M4：平台直管扩展不生成 openrc 单元（否则 supervise 会与平台抢着启动）
+    if ext_platform_mode(name):
+        if os.path.exists(ext_service(name)):
+            run(["/sbin/rc-service", f"dsh-mu-ext-{name}", "stop"], check=False, capture=True)
+            run(["/sbin/rc-service", f"dsh-mu-ext-{name}", "zap"], check=False, capture=True)
+            with contextlib.suppress(OSError):
+                os.unlink(ext_service(name))
+            run(["/sbin/rc-update", "del", f"dsh-mu-ext-{name}", "default"], check=False,
+                capture=True)
+            info(f"ext {name}: removed openrc unit (platform supervisor)")
+        return ""
     entry = str(((manifest.get("service") or {}).get("entry") or "/opt/ext/dsh-mu-broker"))
     return f"""#!/sbin/openrc-run
 # generated by dsh-muctl - extension appliance '{name}'
@@ -7361,6 +7995,10 @@ def ext_status(name: str) -> str:
             text = ((res.stdout or "") + (res.stderr or "")).lower()
             return "running" if "started" in text or "running" in text else "stopped"
     if not os.path.exists(ext_service(name)):
+        # P0/M4：平台直管扩展没有单元 —— 以 cgroup 为准（进程真的在不在）
+        if ext_platform_mode(name):
+            procs = (read_text(f"/sys/fs/cgroup/dsh-mu-ext/{name}/cgroup.procs") or "").split()
+            return "running" if procs else "stopped"
         return "absent"
     res = run(["/sbin/rc-service", f"dsh-mu-ext-{name}", "status"], check=False, capture=True)
     text = ((res.stdout or "") + (res.stderr or "")).lower()
@@ -7538,15 +8176,31 @@ def ext_reload(quiet: bool = False) -> dict:
         atomic_write(meta_path, meta_text, mode=0o644)
         svc_text = render_ext_service(manifest)
         svc_path = ext_service(name)
-        svc_changed = (read_text(svc_path) or "") != svc_text
-        atomic_write(svc_path, svc_text, mode=0o755)
-        run(["/sbin/rc-update", "add", f"dsh-mu-ext-{name}", "default"], check=False)
+        platform_ext = ext_platform_mode(name)
+        if platform_ext:
+            if os.path.exists(svc_path):
+                with contextlib.suppress(OSError):
+                    os.unlink(svc_path)
+            svc_changed = False
+        else:
+            svc_changed = (read_text(svc_path) or "") != svc_text
+            atomic_write(svc_path, svc_text, mode=0o755)
+            run(["/sbin/rc-update", "add", f"dsh-mu-ext-{name}", "default"], check=False)
         running = ext_status(name) == "running"
-        supervised = unit_is_supervised(f"ext-{name}")
+        supervised = True if platform_ext else unit_is_supervised(f"ext-{name}")
         if conf_changed or meta_changed or svc_changed or not running or not supervised:
             reason = ("config changed" if (conf_changed or meta_changed or svc_changed)
                       else ("not running" if not running else "not supervised"))
             info(f"extension {name}: restarting ({reason})")
+            if platform_ext:
+                with contextlib.suppress(Exception):
+                    stop_ext_platform(name)
+                start_ext_platform(name)
+                time.sleep(1.0)
+                if ext_status(name) not in ("running", "unsupervised"):
+                    warn(f"extension {name}: platform start did not come up")
+                report["installed"].append(name)
+                continue
             if not running or not supervised:
                 with contextlib.suppress(Exception):
                     run(["/sbin/rc-service", f"dsh-mu-ext-{name}", "zap"], check=False,
@@ -7835,6 +8489,68 @@ def install_package_direct(name: str, pkg: str, asset: dict) -> tuple[bool, str]
     with contextlib.suppress(OSError):
         os.chown(pkg_json, uid, gid)
     return True, f"direct-unpack {version} -> {target}"
+
+
+def materialize_platform_plugins(name: str) -> list[str]:
+    """把平台推送的插件从 pnpm 依赖里"摘出来"，改成 node_modules 下的真实目录。
+
+    为什么：平台用 dependencies + file: 规格推送插件，而用户通过插件市场安装时
+    会跑 pnpm install 重写 node_modules/.pnpm；一旦 pnpm 认为"已安装"（lock 里记着、
+    源 tgz 却不在了），就会留下悬空链接 → DSH 报 "cannot resolve profile bundle"。
+    改成真实目录后，pnpm 不再拥有它们，用户怎么装都不会动到平台插件。
+    """
+    import shutil
+    import tarfile
+    import tempfile
+    prof = f"{instance_home(name)}/.dsh/profiles/{instance_profile(name)}"
+    pkg_path = f"{prof}/package.json"
+    doc = json.loads(read_text(pkg_path) or "{}")
+    deps = dict(doc.get("dependencies") or {})
+    if not deps:
+        return []
+    changed = []
+    for dep, spec in list(deps.items()):
+        spec = str(spec or "")
+        if not spec.startswith("file:"):
+            continue
+        src = spec[5:]
+        if not (src.startswith("/opt/dsh-mu-plugins/") or "/.cache/dsh-mu-plugins/" in src):
+            continue
+        scope, _, base = dep.rpartition("/")
+        dest_root = f"{prof}/node_modules/{scope}" if scope else f"{prof}/node_modules"
+        dest = f"{dest_root}/{base}"
+        # 已经是可用的真实目录 → 只从 dependencies 摘掉
+        ok = os.path.isdir(dest) and os.path.exists(f"{dest}/package.json")
+        if not ok:
+            with contextlib.suppress(Exception):
+                tmp = tempfile.mkdtemp(prefix="dsh-mu-plug-")
+                if os.path.isdir(src):
+                    shutil.copytree(src, tmp, dirs_exist_ok=True)
+                    shutil.rmtree(dest, ignore_errors=True)
+                    os.makedirs(dest_root, exist_ok=True)
+                    shutil.copytree(tmp, dest, dirs_exist_ok=True)
+                elif src.endswith(".tgz") and os.path.exists(src):
+                    with tarfile.open(src) as tf:
+                        tf.extractall(tmp, filter="data")
+                    root = f"{tmp}/package" if os.path.isdir(f"{tmp}/package") else tmp
+                    shutil.rmtree(dest, ignore_errors=True)
+                    os.makedirs(dest_root, exist_ok=True)
+                    shutil.copytree(root, dest, dirs_exist_ok=True)
+                shutil.rmtree(tmp, ignore_errors=True)
+            ok = os.path.isdir(dest) and os.path.exists(f"{dest}/package.json")
+        if ok:
+            deps.pop(dep, None)
+            changed.append(dep)
+    if changed:
+        doc["dependencies"] = deps
+        prof_bundles = list(((doc.get("dsh") or {}).get("profile") or {}).get("bundles") or [])
+        for dep in changed:
+            if dep not in prof_bundles:
+                prof_bundles.append(dep)
+        with contextlib.suppress(Exception):
+            doc.setdefault("dsh", {}).setdefault("profile", {})["bundles"] = prof_bundles
+        atomic_write(pkg_path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n", mode=0o600)
+    return changed
 
 
 def install_phase(st: dict, name: str, phases: set[str]) -> list[str]:
@@ -9831,14 +10547,15 @@ def runtime_materialize(rid: str, quiet: bool = False) -> bool:
     if not _is_mounted(d):
         strategy, why = runtime_mount_strategy()
         done = False
-        if strategy == "loop":
-            res = run(["mount", "-t", "squashfs", "-o", "loop,ro", img, d],
-                      check=False, capture=True)
-            done = res.returncode == 0
-            if done and not quiet:
-                info(f"mounted {os.path.basename(img)} -> {d} (零解压，loop)")
-            elif not done:
-                warn(f"loop mount failed ({(res.stderr or '').strip()[:120]}); trying fuse")
+        # 不信任策略探测：LXC 里 /sys/module/loop 可能不存在但 loop 其实可用
+        # （.70 重启后实测：探测说"没有 loop"，手动 mount -o loop 却成功）→ 先真试一次
+        res = run(["mount", "-t", "squashfs", "-o", "loop,ro", img, d],
+                  check=False, capture=True)
+        done = res.returncode == 0
+        if done and not quiet:
+            info(f"mounted {os.path.basename(img)} -> {d} (零解压，loop)")
+        elif not done:
+            warn(f"loop mount failed ({(res.stderr or '').strip()[:120]}); trying fuse")
         if not done and fuse_available():
             done = fuse_mount_image(img, d)
             if done and not quiet:
@@ -10144,6 +10861,52 @@ def instance_running_runtime(name: str) -> str:
     （默认被切换后所有跟随实例的 conf 会立即改写，但进程只有重启才换 ✓）
     """
     import glob as _glob
+
+    def _norm_rid(raw: str) -> str:
+        rid = str(raw or "").strip()
+        for suffix in (".squashfs", ".img", ".manifest.json"):
+            if rid.endswith(suffix):
+                rid = rid[: -len(suffix)]
+        if rid.startswith("dsh-"):
+            rid = rid[4:]
+        return rid
+
+    def _runtime_of_pid(pid: str) -> str:
+        """读该 pid 命名空间里 /usr/local/lib/node_modules 的挂载来源 → runtime id"""
+        info = read_text(f"/proc/{pid}/mountinfo") or ""
+        for line in info.splitlines():
+            parts = line.split(" - ")
+            if len(parts) != 2:
+                continue
+            left, right = parts
+            fields = left.split()
+            if len(fields) < 5 or fields[4] != "/usr/local/lib/node_modules":
+                continue
+            right_fields = right.split()
+            src = right_fields[1] if len(right_fields) > 1 else ""
+            # ① 目录/文件 bind：source 就是路径（…/runtimes/<id>/…）
+            if "/runtimes/" in src:
+                rid = src.split("/runtimes/", 1)[1].split("/", 1)[0]
+                if parse_runtime_id(rid):
+                    return rid
+            # ② squashfs：source 是 /dev/loopN，真实身份在 loop 的 backing_file 里
+            #    实测：/usr/local/lib/node_modules 是 "squashfs /dev/loop1"，
+            #    直接看 source 永远看不到 runtimes/<id> ✗
+            m = re.match(r"^/dev/(loop\d+)$", src)
+            if m:
+                backing = read_text(f"/sys/class/block/{m.group(1)}/loop/backing_file") or ""
+                if "/runtimes/" in backing:
+                    rid = _norm_rid(backing.split("/runtimes/", 1)[1].split("/", 1)[0])
+                    if parse_runtime_id(rid):
+                        return rid
+        return ""
+
+    # ① 先按 cgroup 找（权威：实例的进程一定在这个 cgroup 里，不依赖 openrc 的 started 标记）
+    for pid in (read_text(f"/sys/fs/cgroup/dsh-mu/{name}/cgroup.procs") or "").split():
+        with contextlib.suppress(Exception):
+            rid = _runtime_of_pid(pid)
+            if rid:
+                return rid
     cand = _glob.glob(f"/run/openrc/started/dsh-mu-instance.{name}") or []
     if not cand:
         cand = _glob.glob(f"{VAR}/instances/{name}/rootfs")  # 仅用于存在性判断
@@ -10165,7 +10928,7 @@ def instance_running_runtime(name: str) -> str:
                     continue
                 src = right.split()[1] if len(right.split()) > 1 else ""
                 if "/runtimes/" in src:
-                    rid = src.split("/runtimes/", 1)[1].split("/", 1)[0]
+                    rid = _norm_rid(src.split("/runtimes/", 1)[1].split("/", 1)[0])
                     if parse_runtime_id(rid):
                         return rid
     return ""
@@ -12510,6 +13273,57 @@ def reload_gateway_if_stale(quiet: bool = False) -> bool:
 WATCHDOG_INTERVAL = 60
 
 
+def memory_reclaim_if_needed(st: dict, force: bool = False) -> dict:
+    """可用内存偏低时回收页缓存（drop_caches=1）。
+
+    为什么需要：虚拟化平台（PVE/KVM）按客户机实际占用的物理页统计内存，
+    Linux 的 page cache 也算在内 → 主机面板显示 85%+，实际客户机仍有大量可用内存。
+    这里只在"真的低于阈值"时回收，避免频繁抖动。
+    """
+    out = {"free_mb": 0, "threshold": 0, "fired": False}
+    with contextlib.suppress(Exception):
+        limit = int((st.get("config") or {}).get("mem_reclaim_free_mb", 400) or 0)
+        out["threshold"] = limit
+        if not force and limit <= 0:
+            return out
+        info_mem = read_text("/proc/meminfo") or ""
+        free_kb = 0
+        for line in info_mem.splitlines():
+            if line.startswith("MemAvailable:"):
+                free_kb = int(line.split()[1])
+                break
+        out["free_mb"] = free_kb // 1024
+        if not force and free_kb // 1024 >= limit:
+            return out
+        run(["sync"], check=False, capture=True)
+        atomic_write("/proc/sys/vm/drop_caches", "1\n", mode=0o644)
+        out["fired"] = True
+        info(f"memory: 可用 {out['free_mb']}MB < {limit}MB → 已回收页缓存")
+    return out
+
+
+def egress_self_heal() -> bool:
+    """出网规则自愈：有实例声明限制但 nft 表不在 → 重新装载。
+
+    调用点是 watchdog 主循环（和实例启动后），不放在 scan 内部：
+    开机时 cgroup 可能还没建好，nft 整表会失败，需要多轮重试。
+    """
+    try:
+        st = load_state()
+        enforced = [n for n in (st.get("instances") or {}) if instance_egress(st, n)[0] != "open"]
+        if not enforced:
+            return False
+        tables = run(["nft", "list", "tables"], check=False, capture=True).stdout or ""
+        if "dshmu" in tables:
+            return False
+        apply_egress(st, quiet=True)
+        info(f"egress: 重新装载出网规则（{len(enforced)} 台受限）")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        warn(f"egress: 自愈失败：{exc}"[:200])
+        return False
+
+
 def watchdog_scan(heal: bool = True) -> dict:
     """扫一遍所有"应该跑"的实例：端口不通 → 重启它 ✓；supervisor 丢了 → 顺手修 ✓
 
@@ -12528,6 +13342,14 @@ def watchdog_scan(heal: bool = True) -> dict:
             info(f"watchdog: rotated {item['file']}")
     # 平台自身：admin 后端 / 网关 停了就拉起来 ✓
     # （客户机上踩到：装完 apk 后 dsh-mud 处于 stopped ✗ 整个 admin 打不开 ✗）
+    # 升级请求（sync 写入）：admin 换新代码。唯一执行者是 watchdog，避免并发抢拉。
+    with contextlib.suppress(Exception):
+        req = "/run/dsh-mu/admin-restart-request"
+        if os.path.exists(req):
+            info("watchdog: admin 收到重启请求（升级后换新代码）")
+            if ensure_admin_fresh("watchdog: 升级后换新代码"):
+                with contextlib.suppress(OSError):
+                    os.unlink(req)
     cfg_now = (st.get("config") or {})
     svc_ports = {"dsh-mud": admin_port(),
                  "dsh-mu-gateway": int(cfg_now.get("gateway_listen") or 80)}
@@ -12574,7 +13396,8 @@ def watchdog_scan(heal: bool = True) -> dict:
     # → 依赖它的实例启动时连不上 socket，卡在 epoll 不绑端口 ✗
     for name in sorted(ext_manifests()):
         svc = f"dsh-mu-ext-{name}"
-        if not os.path.exists(f"/etc/init.d/{svc}"):
+        # P0/M4：平台直管扩展**没有单元**，不能因此跳过（这正是上一轮 kill 后没拉起的原因）
+        if not os.path.exists(f"/etc/init.d/{svc}") and not ext_platform_mode(name):
             continue
         # 注意：扩展"unsupervised"但进程还在时**不要**动它 ✓
         # （我第一版在这里按 supervision 判，结果 watchdog 每 60 秒给它发一次 SIGTERM ✗
@@ -12584,6 +13407,18 @@ def watchdog_scan(heal: bool = True) -> dict:
         if status in ("running", "unsupervised") and stale_supervisors(f"dsh-mu-ext-{name}"):
             continue
         if status == "running":
+            continue
+        if ext_platform_mode(name):
+            if not heal:
+                bad.append(f"ext-{name}")
+                continue
+            info(f"watchdog: extension {name} platform-managed — restarting via platform")
+            with contextlib.suppress(Exception):
+                start_ext_platform(name)
+            if ext_status(name) in ("running", "unsupervised"):
+                fixed.append(f"ext-{name}")
+            else:
+                failed.append(f"ext-{name}")
             continue
         if not heal:
             bad.append(f"ext-{name}")
@@ -12602,16 +13437,40 @@ def watchdog_scan(heal: bool = True) -> dict:
     # （踩过的坑：实例正在冷启动 20–40 秒 ✗ watchdog 60 秒扫一次就把它重启了 ✗
     #   而 stop 会写 cgroup.kill → 正启动的实例被当场杀掉 ✗ → 永远起不来 ✗）
     grace = int(os.environ.get("DSHMU_WATCHDOG_GRACE") or 240)
-    state_path = "/run/dsh-mu/watchdog.json"
-    try:
-        misses = json.loads(read_text(state_path) or "{}")
-    except Exception:  # noqa: BLE001
-        misses = {}
+    # P4：misses 计数进 sqlite kv（不再写 /run 下的一次性文件）
+    misses = state_kv_get("watchdog.misses", {}) or {}
     now = int(time.time())
     for name, inst in sorted((st.get("instances") or {}).items()):
-        if str((inst or {}).get("state") or "") != "running":
+        if instance_desired(name) != "running":
             continue
-        started = int((inst or {}).get("started_at") or 0)
+        # P0：platform 模式的实例由平台直管，watchdog 的 rc-service 重启会 SIGTERM 掉它 ✗
+        # （.70 实测：平台刚 spawn 的进程被 watchdog 当场杀掉）
+        if instance_supervisor_mode(st, name) == "platform":
+            # P0/M2：平台直管实例由平台自己拉起（rc-service 会 SIGTERM 掉它 ✗）
+            if not _port_open(int((inst or {}).get("port") or 0)):
+                misses[name] = int(misses.get(name) or 0) + 1
+                if misses[name] >= 2 and heal:
+                    info(f"watchdog: {name} platform-managed, not listening — restarting via platform")
+                    # 记录"为什么重启"（admin 的「最近自动重启」读的就是 state.db 的这两个字段）
+                    with contextlib.suppress(Exception):
+                        diag = diagnose_instance(name)
+                        record_failure(st, name, diag)
+                        record_restart_reason(st, name,
+                                              f"watchdog(platform): {diag['class']}: {diag['detail']}")
+                    with contextlib.suppress(Exception):
+                        rec = read_instance_state(name)
+                        hist = list(rec.get("restarts") or [])
+                        hist.append({"at": int(time.time()), "by": "watchdog",
+                                     "misses": misses[name]})
+                        write_instance_state(name, restarts=hist[-20:])
+                    with contextlib.suppress(Exception):
+                        start_instance(load_state(), name, timeout=300)
+                    misses[name] = 0
+            else:
+                misses[name] = 0
+            continue
+        _rt = state_db_instance(name) or {}
+        started = int(_rt.get("rt_started_at") or (inst or {}).get("started_at") or 0)
         if started and now - started < grace:
             misses.pop(name, None)
             continue
@@ -12666,9 +13525,17 @@ def watchdog_scan(heal: bool = True) -> dict:
         except Exception as exc:  # noqa: BLE001
             warn(f"watchdog: {name}: {exc}"[:200])
             failed.append(name)
-    with contextlib.suppress(OSError):
-        os.makedirs(os.path.dirname(state_path), exist_ok=True)
-        atomic_write(state_path, json.dumps(misses), mode=0o644)
+    state_kv_set("watchdog.misses", misses)
+    # 出网规则自愈：开机时 cgroup 可能还没建好，nft 装载会失败（表不存在）。
+    # 这里每轮低成本检查一次：只要"有实例声明了限制"但表不在 → 重新装载。
+    with contextlib.suppress(Exception):
+        enforced = [(n, *_rest) for n in (st.get("instances") or {})
+                    if instance_egress(st, n)[0] != "open"]
+        if enforced:
+            tables = run(["nft", "list", "tables"], check=False, capture=True).stdout or ""
+            if "dshmu" not in tables:
+                res = apply_egress(st, quiet=True)
+                info(f"egress: 重新装载出网规则（{len(enforced)} 台受限）")
     return {"down": bad, "fixed": fixed, "failed": failed, "misses": misses}
 
 
@@ -12727,17 +13594,35 @@ def watchdog_may_start(unit: str, min_interval: float = 120.0) -> bool:
     return True
 
 
+def cmd_memory(args):
+    st = load_state()
+    if getattr(args, "reclaim", False):
+        res = memory_reclaim_if_needed(st, force=True)
+        info(f"memory: 可用 {res['free_mb']}MB；已回收页缓存")
+        return 0
+    res = memory_reclaim_if_needed(st, force=False)
+    info(f"memory: 可用 {res['free_mb']}MB，阈值 {res['threshold']}MB，"
+         f"{'刚刚回收过' if res['fired'] else '无需回收'}")
+    info(f"  想立刻回收一次：dsh-muctl memory --reclaim")
+    return 0
+
+
 def cmd_watchdog(args):
     with contextlib.suppress(Exception):
         reap_duplicate_supervisors("dsh-mu-watchdog")
     ensure_root()
     interval = int(getattr(args, "interval", WATCHDOG_INTERVAL) or WATCHDOG_INTERVAL)
     if getattr(args, "once", False):
+        egress_self_heal()
         res = watchdog_scan(heal=not getattr(args, "dry_run", False))
         print(json.dumps(res, ensure_ascii=False))
         return 0
     info(f"watchdog: event-driven (cgroup.events poll, max {interval}s per wait)")
     while True:
+        with contextlib.suppress(Exception):
+            memory_reclaim_if_needed(load_state())
+        with contextlib.suppress(Exception):
+            egress_self_heal()
         with contextlib.suppress(Exception):
             res = watchdog_scan(heal=True)
             if res["fixed"]:
@@ -12753,8 +13638,433 @@ def cmd_watchdog(args):
                 info(f"watchdog: cgroup membership changed ({changed} event(s)) — scanning")
 
 
+def _proc_pids_matching(pattern: str) -> list[tuple[float, int]]:
+    out = []
+    for pid in (os.listdir("/proc") or []):
+        if not pid.isdigit():
+            continue
+        with contextlib.suppress(Exception):
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\x00", b" ").decode()
+            if pattern in cmd:
+                out.append((proc_start_epoch(int(pid)), int(pid)))
+    return out
+
+
+def ensure_admin_fresh(reason: str = "") -> bool:
+    """让 admin 后端确实在跑当前代码。**唯一入口**，用文件锁串行化。
+
+    为什么需要它：openrc 的 stop/restart 在记账丢失时不会真的换进程，
+    而多个调用点（sync 的多处、watchdog、doctor --fix）各做一套会互相抢拉，
+    实测会把 admin 拉进"起了又死"的循环。这里统一成一个动作：
+      停 → pkill → 等 8787/8098 释放 → zap → start → 验证 → 失败则直接拉起
+    """
+    import fcntl
+    port = admin_port()
+    os.makedirs("/run/dsh-mu", exist_ok=True)
+    lock_path = "/run/dsh-mu/admin-restart.lock"
+    with open(lock_path, "w") as lock_fh:
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return _port_open(port)          # 已有别人在做，别抢
+        if _port_open(port) and not admin_is_stale() and not reason:
+            return True
+        if reason:
+            info(f"admin: {reason}")
+        run(["/sbin/rc-service", "dsh-mud", "stop"], check=False, capture=True)
+        run(["pkill", "-f", "dsh-mud"], check=False, capture=True)
+        for _ in range(15):
+            if not _port_open(port) and not _port_open(8098):
+                break
+            with contextlib.suppress(Exception):
+                ensure_port_free(port)
+                ensure_port_free(8098)
+            time.sleep(1.0)
+        run(["/sbin/rc-service", "dsh-mud", "zap"], check=False, capture=True)
+        run(["/sbin/rc-service", "dsh-mud", "start"], check=False, capture=True)
+        for _ in range(20):
+            if _port_open(port):
+                mark_admin_restarted()
+                info(f"admin: 已就绪（端口 {port}）")
+                return True
+            time.sleep(1.0)
+        warn(f"admin: openrc 启动失败 → 释放端口后重试一次")
+        for _ in range(10):
+            if not _port_open(port) and not _port_open(8098):
+                break
+            with contextlib.suppress(Exception):
+                ensure_port_free(port)
+                ensure_port_free(8098)
+            time.sleep(1.0)
+        run(["/sbin/rc-service", "dsh-mud", "zap"], check=False, capture=True)
+        run(["/sbin/rc-service", "dsh-mud", "start"], check=False, capture=True)
+        for _ in range(15):
+            if _port_open(port):
+                mark_admin_restarted()
+                info(f"admin: 二次启动成功（端口 {port}）")
+                return True
+            time.sleep(1.0)
+        warn(f"admin: openrc 两次都失败 → 直接拉起（端口 {port}）")
+        with contextlib.suppress(Exception):
+            out = open(f"{LOGS}/admin.log", "ab", buffering=0)
+            err = open(f"{LOGS}/admin.err.log", "ab", buffering=0)
+            subprocess.Popen(["/usr/local/sbin/dsh-mud", "--listen", f"127.0.0.1:{port}"],
+                             stdout=out, stderr=err, stdin=subprocess.DEVNULL,
+                             start_new_session=True, close_fds=True)
+        for _ in range(20):
+            if _port_open(port):
+                mark_admin_restarted()
+                info(f"admin: 直接拉起成功（端口 {port}）")
+                return True
+            time.sleep(1.0)
+        warn("admin: 仍不可用，见 /var/log/dsh-mu/admin.err.log")
+        return False
+
+
+def admin_is_stale() -> bool:
+    with contextlib.suppress(OSError):
+        mtime = os.path.getmtime("/usr/local/sbin/dsh-mud")
+    if not mtime:
+        return False
+    procs = _proc_pids_matching("dsh-mud")
+    if not procs:
+        return False
+    started, _pid = min(procs)
+    return started + 2 < mtime
+
+
+def restart_stale_admin() -> bool:
+    """升级后 admin 后端（dsh-mud）可能还在跑旧代码。
+
+    判据：进程启动时间 < /usr/local/sbin/dsh-mud 的 mtime。
+    rc-service restart 在 openrc 记账丢失时不会真的换进程（实测），
+    所以用 stop → pkill → start → 健康检查（admin 端口）。
+    """
+    if not os.path.exists("/etc/init.d/dsh-mud"):
+        return False
+    with contextlib.suppress(OSError):
+        mtime = os.path.getmtime("/usr/local/sbin/dsh-mud")
+    if not mtime:
+        return False
+    procs = _proc_pids_matching("dsh-mud")
+    if not procs:
+        return False
+    started, _pid = min(procs)
+    if started + 2 >= mtime:
+        return False
+    port = admin_port()
+    info("admin: 进程比当前 dsh-mud 更旧（升级后未重启）→ 重启一次")
+    run(["/sbin/rc-service", "dsh-mud", "stop"], check=False, capture=True)
+    run(["pkill", "-f", "dsh-mud"], check=False, capture=True)
+    # 等端口真的释放：admin 会同时占用 8787（HTTP）与 8098（RESP），
+    # 旧进程没退干净就启动新进程 → 新进程绑定失败后立刻退出（实测踩到）
+    for _ in range(15):
+        busy = [p for p in (port, 8098) if _port_open(int(p))]
+        if not busy:
+            break
+        for p in busy:
+            with contextlib.suppress(Exception):
+                ensure_port_free(int(p))
+        time.sleep(1.0)
+    run(["/sbin/rc-service", "dsh-mud", "zap"], check=False, capture=True)
+    run(["/sbin/rc-service", "dsh-mud", "start"], check=False, capture=True)
+    for _ in range(10):
+        if _port_open(port):
+            info(f"admin: 已用新代码重启 ✓（端口 {port}）")
+            return True
+        time.sleep(1.0)
+    # 兜底：openrc 起不来时直接拉起（admin 必须可用，否则整个控制台 502）
+    warn(f"admin: openrc 启动后端口 {port} 未就绪 → 直接拉起一次")
+    with contextlib.suppress(Exception):
+        out = open(f"{LOGS}/admin.log", "ab", buffering=0)
+        err = open(f"{LOGS}/admin.err.log", "ab", buffering=0)
+        subprocess.Popen(["/usr/local/sbin/dsh-mud", "--listen", f"127.0.0.1:{port}"],
+                         stdout=out, stderr=err, stdin=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)
+    for _ in range(10):
+        if _port_open(port):
+            info(f"admin: 直接拉起成功 ✓（端口 {port}）")
+            return True
+        time.sleep(1.0)
+    warn(f"admin: 仍不可用，请检查 /var/log/dsh-mu/admin.err.log")
+    return False
+
+
+def restart_stale_gateway() -> bool:
+    """网关跑在 jail 里（nginx + lua）。当 jail 包装器或网关脚本比进程新时，
+    需要**安全重启**：先 stop（cgroup.kill 真杀）再 start —— 不能只 SIGHUP，
+    因为 SIGHUP 只重载配置，不会换二进制。"""
+    if not os.path.exists("/etc/init.d/dsh-mu-gateway"):
+        return False
+    procs = _proc_pids_matching("dsh-mu-gateway")
+    if not procs:
+        return False
+    started, _pid = min(procs)
+    newest = 0.0
+    for path in ("/usr/local/sbin/dsh-mu-jail", "/usr/local/lib/dsh-mu/gateway-run.sh"):
+        with contextlib.suppress(OSError):
+            newest = max(newest, os.path.getmtime(path))
+    if not newest or started + 2 >= newest:
+        return False
+    port = int((load_state().get("config") or {}).get("gateway_listen") or 80)
+    info("gateway: 包装器/脚本比进程新（升级后未重启）→ 安全重启一次")
+    run(["/sbin/rc-service", "dsh-mu-gateway", "stop"], check=False, capture=True)
+    run(["pkill", "-f", "dsh-mu-gateway"], check=False, capture=True)
+    time.sleep(1.0)
+    with contextlib.suppress(Exception):
+        ensure_port_free(port)
+    run(["/sbin/rc-service", "dsh-mu-gateway", "start"], check=False, capture=True)
+    for _ in range(15):
+        if _port_open(port):
+            info(f"gateway: 已用新脚本重启 ✓（端口 {port}）")
+            return True
+        time.sleep(1.0)
+    warn(f"gateway: 重启后端口 {port} 未就绪，请检查 /var/log/dsh-mu/__gateway.err.log")
+    return False
+
+
+def restart_stale_watchdog() -> bool:
+    """升级后 watchdog 可能还在跑旧代码（实测：迁移后仍用旧分支，平台拉起没生效）。
+
+    判据：watchdog 进程启动时间 < /usr/local/sbin/dsh-muctl 的 mtime → 重启它。
+    """
+    if not os.path.exists("/etc/init.d/dsh-mu-watchdog"):
+        return False
+    try:
+        mtime = os.path.getmtime("/usr/local/sbin/dsh-muctl")
+    except OSError:
+        return False
+    pids = []
+    for pid in (os.listdir("/proc") or []):
+        if not pid.isdigit():
+            continue
+        with contextlib.suppress(Exception):
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\x00", b" ").decode()
+            if "dsh-muctl watchdog" in cmd:
+                pids.append((proc_start_epoch(int(pid)), int(pid)))
+    if not pids:
+        return False
+    started, _pid = min(pids)
+    if started + 2 >= mtime:
+        return False
+    info("watchdog: 进程比当前 dsh-muctl 更旧（升级后未重启）→ 重启一次")
+    run(["/sbin/rc-service", "dsh-mu-watchdog", "stop"], check=False, capture=True)
+    run(["pkill", "-f", "dsh-muctl watchdog"], check=False, capture=True)
+    time.sleep(1.0)
+    run(["/sbin/rc-service", "dsh-mu-watchdog", "start"], check=False, capture=True)
+    time.sleep(2.0)
+    fresh = []
+    for pid in (os.listdir("/proc") or []):
+        if not pid.isdigit():
+            continue
+        with contextlib.suppress(Exception):
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\x00", b" ").decode()
+            if "dsh-muctl watchdog" in cmd:
+                fresh.append(proc_start_epoch(int(pid)))
+    if fresh and max(fresh) + 2 >= mtime:
+        info("watchdog: 已用新代码重启 ✓")
+        return True
+    warn("watchdog: 重启后仍是旧进程（请手动检查 dsh-mu-watchdog 单元）")
+    return False
+
+
+# ── 状态收敛 P1：sqlite 单一所有者的影子写（docs/30）──────────────────
+def state_db_upsert_instance(name: str, **fields) -> None:
+    """instances_state：配置 + 意图（desired_state 只应由控制面写）"""
+    with contextlib.suppress(Exception):
+        db = state_db_connect()
+        row = db.execute("SELECT * FROM instances_state WHERE name=?", (name,)).fetchone()
+        cur = dict(row) if row else {"name": name, "user": "", "port": 0,
+                                     "supervisor": "openrc", "desired_state": "stopped",
+                                     "runtime_next": "", "updated_at": 0}
+        cur.update({k: v for k, v in fields.items() if v is not None})
+        cur["updated_at"] = int(time.time())
+        db.execute("""INSERT INTO instances_state
+                      (name,user,port,supervisor,desired_state,runtime_next,updated_at)
+                      VALUES (?,?,?,?,?,?,?)
+                      ON CONFLICT(name) DO UPDATE SET
+                        user=excluded.user, port=excluded.port,
+                        supervisor=excluded.supervisor,
+                        desired_state=excluded.desired_state,
+                        runtime_next=excluded.runtime_next,
+                        updated_at=excluded.updated_at""",
+                   (cur["name"], cur["user"], int(cur["port"] or 0), cur["supervisor"],
+                    cur["desired_state"], cur["runtime_next"], cur["updated_at"]))
+        db.commit()
+        db.close()
+
+
+def state_db_write_runtime(name: str, **facts) -> None:
+    """instance_runtime：观测事实（只由执行者写）"""
+    with contextlib.suppress(Exception):
+        db = state_db_connect()
+        row = db.execute("SELECT * FROM instance_runtime WHERE name=?", (name,)).fetchone()
+        cur = dict(row) if row else {"name": name, "pid": 0, "started_at": 0,
+                                     "runtime_used": "", "live": 0, "updated_at": 0}
+        cur.update({k: v for k, v in facts.items() if v is not None})
+        cur["updated_at"] = int(time.time())
+        db.execute("""INSERT INTO instance_runtime
+                      (name,pid,started_at,runtime_used,live,updated_at)
+                      VALUES (?,?,?,?,?,?)
+                      ON CONFLICT(name) DO UPDATE SET
+                        pid=excluded.pid, started_at=excluded.started_at,
+                        runtime_used=excluded.runtime_used, live=excluded.live,
+                        updated_at=excluded.updated_at""",
+                   (cur["name"], int(cur["pid"] or 0), int(cur["started_at"] or 0),
+                    cur["runtime_used"] or "", 1 if cur["live"] else 0, cur["updated_at"]))
+        db.commit()
+        db.close()
+
+
+def state_db_append_event(name: str, kind: str, by: str = "", reason: str = "",
+                          detail: str = "") -> None:
+    """instance_events：只有"发现者"追加（watchdog / 失败诊断）"""
+    with contextlib.suppress(Exception):
+        db = state_db_connect()
+        db.execute("""INSERT INTO instance_events (name, kind, at, by, reason, detail)
+                      VALUES (?,?,?,?,?,?)""",
+                   (name, kind, int(time.time()), by, reason[:300], detail[:500]))
+        db.execute("""DELETE FROM instance_events WHERE name=? AND id NOT IN
+                      (SELECT id FROM instance_events WHERE name=? ORDER BY at DESC, id DESC LIMIT 100)""",
+                   (name, name))
+        db.commit()
+        db.close()
+
+
+def state_kv_get(key: str, default=None):
+    with contextlib.suppress(Exception):
+        db = state_db_connect()
+        row = db.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
+        db.close()
+        if row is not None:
+            import json as _json
+            return _json.loads(row["v"])
+    return default
+
+
+def state_kv_set(key: str, value) -> None:
+    import json as _json
+    with contextlib.suppress(Exception):
+        db = state_db_connect()
+        db.execute("INSERT INTO kv (k, v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                   (key, _json.dumps(value, ensure_ascii=False)))
+        db.commit()
+        db.close()
+
+
+def state_db_instance(name: str) -> dict:
+    """P2：从 sqlite 读一个实例的状态（desired + runtime）。缺行返回 {}。"""
+    out = {}
+    with contextlib.suppress(Exception):
+        db = state_db_connect()
+        row = db.execute("SELECT * FROM instances_state WHERE name=?", (name,)).fetchone()
+        if row:
+            out.update(dict(row))
+        row = db.execute("SELECT * FROM instance_runtime WHERE name=?", (name,)).fetchone()
+        if row:
+            out.update({f"rt_{k}": v for k, v in dict(row).items() if k != "name"})
+        db.close()
+    return out
+
+
+def state_db_all_instances() -> dict:
+    out = {}
+    with contextlib.suppress(Exception):
+        db = state_db_connect()
+        for row in db.execute("SELECT * FROM instances_state"):
+            d = dict(row)
+            out[d["name"]] = d
+        for row in db.execute("SELECT * FROM instance_runtime"):
+            d = dict(row)
+            if d["name"] in out:
+                out[d["name"]].update({f"rt_{k}": v for k, v in d.items() if k != "name"})
+        db.close()
+    return out
+
+
+def instance_last_auto_restart(name: str) -> dict:
+    """P2：最近一次自动重启事件（替代 state.json 的 last_restart_at 单值字段）"""
+    with contextlib.suppress(Exception):
+        db = state_db_connect()
+        row = db.execute("""SELECT * FROM instance_events WHERE name=? AND kind='watchdog-restart'
+                            ORDER BY at DESC, id DESC LIMIT 1""", (name,)).fetchone()
+        db.close()
+        if row:
+            return dict(row)
+    return {}
+
+
+def state_dump(verbose: bool = True) -> dict:
+    """P1 验收：对照文件与 sqlite 的差异（只读）"""
+    st = load_state()
+    out = {"instances": [], "users": [], "runtime": [], "events": []}
+    with contextlib.suppress(Exception):
+        db = state_db_connect()
+        rows = {r["name"]: dict(r) for r in db.execute("SELECT * FROM instances_state")}
+        for name, inst in sorted((st.get("instances") or {}).items()):
+            rec = read_instance_state(name)
+            want = {"user": inst.get("user") or "", "port": int(inst.get("port") or 0),
+                    "supervisor": instance_supervisor_mode(st, name),
+                    "desired_state": rec.get("expected") or inst.get("state") or "stopped",
+                    "runtime_next": resolve_instance_runtime(name)}
+            got = rows.get(name)
+            if not got:
+                out["instances"].append(f"{name}: 不在 instances_state")
+                continue
+            diff = {k: (want[k], got.get(k)) for k in want if str(want[k]) != str(got.get(k))}
+            if diff:
+                out["instances"].append(f"{name}: {diff}")
+        rt = {r["name"]: dict(r) for r in db.execute("SELECT * FROM instance_runtime")}
+        for name in sorted((st.get("instances") or {})):
+            rec = read_instance_state(name)
+            got = rt.get(name)
+            if not rec:
+                continue
+            want_pid = int(rec.get("pid") or 0)
+            if not got:
+                out["runtime"].append(f"{name}: 不在 instance_runtime")
+            elif int(got.get("pid") or 0) != want_pid:
+                out["runtime"].append(f"{name}: pid {want_pid} vs {got.get('pid')}")
+        out["events"] = [f"{r['name']}/{r['kind']}@{r['at']}"
+                         for r in db.execute("SELECT name,kind,at FROM instance_events ORDER BY at DESC LIMIT 5")]
+        db.close()
+    if verbose:
+        info(f"instances 差异: {len(out['instances'])}")
+        for line in out["instances"][:10]:
+            info(f"  - {line}")
+        info(f"runtime 差异: {len(out['runtime'])}")
+        for line in out["runtime"][:10]:
+            info(f"  - {line}")
+        info(f"最近事件: {out['events'] or '(无)'}")
+    return out
+
+
+def cmd_state_dump(args):
+    ensure_root()
+    res = state_dump(verbose=not getattr(args, "json", False))
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
 def cmd_sync(args):
     ensure_root()
+    with contextlib.suppress(Exception):
+        render_instances_service()      # P0：开机恢复单元（遍历 platform 模式实例/扩展）
+    with contextlib.suppress(Exception):
+        restart_stale_watchdog()        # P0：升级后不要让 watchdog 跑旧代码
+    with contextlib.suppress(Exception):
+        if admin_is_stale():
+            ensure_admin_fresh("升级后 admin 换新代码")
+    with contextlib.suppress(Exception):
+        restart_stale_gateway()         # jail 包装器/网关脚本变了要安全重启
+    with contextlib.suppress(Exception):
+        _n = migrate_events_to_sqlite()
+        if _n:
+            info(f"events: 已把 {_n} 条历史事件导入 sqlite")
+    with contextlib.suppress(OSError):
+        # P4：watchdog 的重试计数已迁到 sqlite kv，清掉旧的 /run 文件
+        if os.path.exists("/run/dsh-mu/watchdog.json"):
+            os.unlink("/run/dsh-mu/watchdog.json")
     st = load_state()
     for _pid in migrate_provider_packages():
         info(f"provider {_pid}: 缺参数不再禁用，改为可选（调用时会提示）")
@@ -16879,6 +18189,13 @@ def cmd_egress(args):
     st = load_state()
     action = args.action
 
+    if action == "restore":
+        # 开机时把规则表重新装载（nft 规则不跨重启保存）
+        res = apply_egress(st, quiet=False)
+        info(f"egress: loaded={res.get('loaded')} rules={res.get('rules')}"
+             if isinstance(res, dict) else "egress: restored")
+        return 0
+
     def save_and_apply(note: str):
         save_state(st)
         res = apply_egress(st, quiet=False)
@@ -17507,6 +18824,25 @@ def cmd_tls(args):
     with contextlib.suppress(OSError):
         os.chmod(TLS_DIR, 0o750)
 
+    if action == "renew":
+        # 平台不内置 ACME 客户端：有 certbot/acme.sh 就用它续，没有就明确告诉用户怎么续
+        for argv in (["certbot", "renew", "--quiet"],
+                     ["acme.sh", "--renew", "--ecc"]):
+            if shutil.which(argv[0]):
+                info(f"tls: 用 {argv[0]} 续期…")
+                res = run(argv, check=False, capture=True)
+                if res.returncode == 0:
+                    info(f"tls: {argv[0]} 续期完成；如证书路径不变，网关会自动重载")
+                    return 0
+                warn(f"tls: {argv[0]} 续期失败：{(res.stderr or res.stdout or '')[-200:]}")
+                return 1
+        warn("tls: 这台机器没有 ACME 客户端（certbot / acme.sh），平台不会自己申请证书")
+        info("  续期步骤：")
+        info("    1) 用你的 ACME 客户端续期（例：certbot certonly -d <域名>）")
+        info("    2) dsh-muctl tls import --cert fullchain.pem --key privkey.pem")
+        info("    3) dsh-muctl sync")
+        return 1
+
     if action == "status":
         info("TLS dir    : " + TLS_DIR)
         info("enabled    : " + ("yes" if tls_enabled(cfg) else "no"))
@@ -17735,6 +19071,10 @@ DOCTOR_HUMAN: dict[str, tuple[str, str, str]] = {
     "instance patch freshness": ("实例的模型/计划配置是否最新", "suggestion",
                                  "dsh-muctl instance restart <实例名>"),
     "profile bundles": ("实例缺插件包", "blocking", "dsh-muctl instance-repair <实例名>"),
+    "instance lifecycle consistency": ("平台直管实例状态是否一致", "suggestion",
+                                       "dsh-muctl instance restart <实例名>"),
+    "state writer consistency": ("状态写者是否一致", "suggestion",
+                                "dsh-muctl instance status <实例名>"),
     "instance supervision": ("实例守护（崩溃后会自动拉起）", "suggestion",
                              "dsh-muctl instance restart <实例名>"),
     "admin code": ("后台是否在跑旧代码", "blocking", "dsh-muctl sync"),
@@ -17772,7 +19112,8 @@ DOCTOR_HUMAN: dict[str, tuple[str, str, str]] = {
                          "dsh-muctl instance bind-user <实例> <账号>"),
     "HTTPS": ("HTTPS 配置", "suggestion", "dsh-muctl tls status"),
     "HTTPS certificate": ("HTTPS 证书", "suggestion", "dsh-muctl tls status"),
-    "HTTPS certificate expiry": ("HTTPS 证书有效期", "suggestion", "dsh-muctl tls renew"),
+    "HTTPS certificate expiry": ("HTTPS 证书有效期", "suggestion",
+                                 "用 ACME 客户端续期后：dsh-muctl tls import --cert … --key … && dsh-muctl sync"),
     "HTTPS listening on 443": ("HTTPS 端口 443", "suggestion", "dsh-muctl tls status"),
     "platform config": ("平台配置", "blocking", "dsh-muctl config list"),
     "platform state": ("平台状态文件", "blocking", "dsh-muctl sync-state"),
@@ -18482,7 +19823,9 @@ def doctor_checks(st: dict) -> list[dict]:
         # 停着的实例下次启动自然会读到最新 ✓（以前会把它们也列进来 ✗ 平白无故报 WARN ✗）
         if str(iinst.get("state") or "") != "running":
             continue
-        started = int(iinst.get("started_at") or 0)
+        # 用**进程真实启动时间**，不用 state.started_at：
+        # openrc 记账丢失时 state 会停在旧值 → 把"旧 patch"误判成新 ✗（135 上 wenzhaoxing/wukai 实测）
+        started = int(instance_started_epoch(iname) or 0)
         if started and os.path.exists(ppath) and os.path.getmtime(ppath) > started + 5:
             stale.append(iname)
     add("instance patch freshness", DOCTOR_WARN if stale else DOCTOR_PASS,
@@ -18509,9 +19852,52 @@ def doctor_checks(st: dict) -> list[dict]:
             + ", ".join(broken[:3]) + (" …" if len(broken) > 3 else ""),
             "dsh-muctl instance-repair <name> --restart   # 或让用户重装该插件")
 
+    # P0/M5：平台直管实例的"三方一致"检查：state.json 期望 / cgroup 实际 / 端口
+    tri_bad = []
+    for iname, iinst in sorted((st.get("instances") or {}).items()):
+        if instance_supervisor_mode(st, iname) != "platform":
+            continue
+        rec = read_instance_state(iname)
+        db_row = state_db_instance(iname)          # P2：以 sqlite 的 desired/rt 为准
+        want = str((db_row or {}).get("desired_state") or rec.get("expected") or "stopped")
+        procs = (read_text(f"/sys/fs/cgroup/dsh-mu/{iname}/cgroup.procs") or "").split()
+        if db_row and not procs and int(db_row.get("rt_pid") or 0):
+            procs = ["(db)"]                        # sqlite 认为有 pid，但 cgroup 空 → 也算不一致
+        live = _port_open(int((iinst or {}).get("port") or 0))
+        if want == "running" and (not procs or not live):
+            tri_bad.append(f"{iname}(expected running, procs={len(procs)}, live={live})")
+        elif want == "stopped" and (procs or live):
+            tri_bad.append(f"{iname}(expected stopped, procs={len(procs)}, live={live})")
+    if tri_bad:
+        add("instance lifecycle consistency", DOCTOR_WARN,
+            "平台直管实例记账与事实不一致：" + ", ".join(tri_bad[:4]),
+            "dsh-muctl instance restart <name>")
+    else:
+        add("instance lifecycle consistency", DOCTOR_PASS,
+            "平台直管实例的 state.json / cgroup / 端口一致")
+
+    # P4：写者一致性 —— desired 是控制面的意图，watchdog 只能记录事件，不能改意图
+    conflicts = []
+    for iname in sorted((st.get("instances") or {})):
+        row = state_db_instance(iname)
+        if not row:
+            continue
+        if str(row.get("desired_state") or "") == "stopped":
+            ev = instance_last_auto_restart(iname)
+            if ev and int(ev.get("at") or 0) > int(row.get("updated_at") or 0):
+                conflicts.append(f"{iname}(desired=stopped 但 {int(time.time()) - int(ev['at'])}s 前有自动重启)")
+    if conflicts:
+        add("state writer consistency", DOCTOR_WARN,
+            "期望状态与自动重启事件矛盾：" + ", ".join(conflicts[:4]),
+            "dsh-muctl instance status <name>；必要时 instance start/stop 明确意图")
+    else:
+        add("state writer consistency", DOCTOR_PASS,
+            "desired_state 只由控制面写；watchdog 只追加事件")
+
     # 崩了会不会自动拉起？"unsupervised" 的实例不会 ✗（客户机上出现过 ✓ 现在 start 时自愈）
     loose = [n for n in sorted(st["instances"])
              if (st["instances"][n] or {}).get("state") == "running"
+             and instance_supervisor_mode(st, n) != "platform"
              and not unit_is_supervised(n)]
     watchdog_ok = os.path.exists("/run/dsh-mu-watchdog.pid") and unit_is_supervised("watchdog")
     if not loose:
@@ -18785,7 +20171,16 @@ def doctor_checks(st: dict) -> list[dict]:
     for name, inst in sorted(st["instances"].items()):
         port = int(inst.get("port", 0))
         alive = port_in_use(port)
-        declared = inst.get("state", "?")
+        # P3：状态以 sqlite 为准（instances_state.desired_state + instance_runtime.pid）
+        _row = state_db_instance(name)
+        _pid = int((_row or {}).get("rt_pid") or 0)
+        if _row and (_pid or instance_supervisor_mode(st, name) == "platform"):
+            declared = "running" if (alive and _pid) else "stopped"
+        else:
+            cell = cell_state(st, name)
+            declared = ("running" if cell.get("state") in ("running", "not_listening",
+                                                           "starting", "orphan_listener")
+                        else ("running" if alive else "stopped"))
         starting = service_started(name) and not alive
         if declared == "running" and not alive and starting:
             add(f"instance {name}", DOCTOR_WARN,
@@ -19050,28 +20445,43 @@ def doctor_checks(st: dict) -> list[dict]:
         f"这是升级后的过渡现象，不影响使用",
         "" if not cell_rows else "可忽略；想看真实状态：dsh-muctl cell list")
     drift_rows = []
+    soft_rows = []
     for inst_name in sorted(st.get("instances") or {}):
         if str((st["instances"][inst_name] or {}).get("state")) != "running":
             continue
         info_row = instance_drift(st, inst_name)
         if info_row.get("needs_restart"):
-            hot = [k for k, v in (info_row["items"] or {}).items() if v is True]
             drift_rows.append(inst_name)
+        elif info_row.get("soft"):
+            soft_rows.append(inst_name)
     add("instance drift", DOCTOR_PASS if not drift_rows else DOCTOR_WARN,
         "所有实例都在运行最新文件" if not drift_rows else
         f"有 {len(drift_rows)} 台实例仍在运行装包前的旧文件（当前功能正常，但新功能不会生效）："
         f"{'、'.join(drift_rows[:6])}{'…' if len(drift_rows) > 6 else ''}",
         "" if not drift_rows else "dsh-muctl instance restart-stale（后台执行，--status 看进度）")
+    add("instance plugin soft drift", DOCTOR_PASS,
+        "客户端插件已更新（页面刷新即生效；含服务端能力的插件需重启实例）"
+        + (f"：{'、'.join(soft_rows[:6])}{'…' if len(soft_rows) > 6 else ''}" if soft_rows else ""),
+        "")
     owners = listening_pids(admin_port())
     children = service_child_pids("dsh-mud")
     if not owners:
         add("admin port owner", DOCTOR_FAIL, f"nobody is listening on {admin_port()}",
             "dsh-muctl sync")
     elif owners and not set(owners) <= children:
-        add("admin port owner", DOCTOR_FAIL,
-            f"port {admin_port()} is held by pid {owners} which is not a child of the current "
-            f"supervise-daemon (children={sorted(children) or '-'}) — the page may be running "
-            f"an old build", "dsh-muctl sync")
+        # 关键判据是"跑的是不是当前代码"；supervise 纳管与否是次要问题。
+        # 升级时 openrc 起不来会由 ensure_admin_fresh 直接拉起（当前代码），
+        # 这种进程不在 supervise 子进程列表里 → 报 WARN 而不是 FAIL。
+        stale = admin_code_stale(admin_port())
+        if stale:
+            add("admin port owner", DOCTOR_FAIL,
+                f"port {admin_port()} 被旧代码进程 {owners} 占用（早于当前 dsh-mud）",
+                "dsh-muctl sync")
+        else:
+            add("admin port owner", DOCTOR_WARN,
+                f"port {admin_port()} 由 pid {owners[0]} 提供服务（当前代码），"
+                f"但未被 supervise-daemon 纳管；下次 sync 会尝试收编",
+                "dsh-muctl sync")
     else:
         add("admin port owner", DOCTOR_PASS, f"pid {owners[0]} is supervised by dsh-mud")
     usage = logs_usage(st)
@@ -19454,7 +20864,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_default)
 
     sp = sub.add_parser("egress", help="per-instance egress policy (nftables, cgroup-matched)")
-    sp.add_argument("action", choices=["show", "set", "allow", "allow-add", "allow-rm", "instance"])
+    sp.add_argument("action", choices=["show", "set", "allow", "allow-add", "allow-rm", "instance", "restore"])
     sp.add_argument("policy", nargs="?", help="open | no-intranet | allowlist")
     sp.add_argument("name", nargs="?", help="instance name (egress instance)")
     sp.add_argument("--allow", help="allowlist entries, e.g. 10.1.2.3:443,192.168.5.0/24")
@@ -19462,6 +20872,31 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_egress)
 
+    isp = sub.add_parser("instance-start-platform",
+                         help="启动所有 platform 模式的实例/扩展（开机恢复用，幂等）")
+    isp.add_argument("names", nargs="*")
+    isp.add_argument("--all", action="store_true")
+    isp.set_defaults(func=cmd_instance_start_platform)
+    itp = sub.add_parser("instance-stop-platform",
+                         help="停止所有 platform 模式的实例/扩展")
+    itp.add_argument("names", nargs="*")
+    itp.add_argument("--all", action="store_true")
+    itp.set_defaults(func=cmd_instance_stop_platform)
+    sd = sub.add_parser("state-dump", help="P1：对照文件与 sqlite 的状态差异（只读）")
+    sd.add_argument("--json", action="store_true")
+    sd.set_defaults(func=cmd_state_dump)
+    sv = sub.add_parser("ext-supervisor", help="M4：jail 型扩展到平台直管（platform|openrc）")
+    sv.add_argument("name")
+    sv.add_argument("mode", choices=["platform", "openrc"])
+    sv.set_defaults(func=cmd_ext_supervisor)
+    rp = sub.add_parser("runtime", help="运行时镜像管理（list/status/use/ensure-mounted/prune）")
+    rp.add_argument("action", nargs="?", default="status",
+                    choices=["status", "list", "channels", "use", "ensure-mounted", "prune",
+                             "install", "download", "current"])
+    rp.add_argument("name", nargs="?", default="")
+    rp.add_argument("--restart", action="store_true")
+    rp.add_argument("--version", default="")
+    rp.set_defaults(func=cmd_runtime)
     sp = sub.add_parser("ext", help="extensions: jailed appliances shipped by plugin packages")
     sp.add_argument("action", choices=["list", "reload", "status", "start", "stop", "restart",
                                        "logs", "doctor", "cli"], nargs="?", default="list")
@@ -19615,6 +21050,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--days", type=int, default=7, help="usage 视图的时间窗口（天）")
     sp.add_argument("--out", help="with `export`: output path")
     sp.set_defaults(func=cmd_relay)
+    mg = sub.add_parser("instance-migrate-supervisor",
+                        help="M3：实例迁移到平台直管（默认 dry-run）")
+    mg.add_argument("names", nargs="*")
+    mg.add_argument("--apply", action="store_true", help="执行迁移（每台重启一次）")
+    mg.add_argument("--legacy", action="store_true", help="回滚到 openrc（重建单元）")
+    mg.set_defaults(func=cmd_instance_migrate_supervisor)
+    sr = sub.add_parser("instance-supervise-reconcile",
+                         help="P0.5：收敛实例 supervisor（默认 dry-run）")
+    sr.add_argument("names", nargs="*")
+    sr.add_argument("--apply", action="store_true", help="执行去重（不重启实例）")
+    sr.add_argument("--json", action="store_true")
+    sr.set_defaults(func=cmd_instance_supervise_reconcile)
     sp = sub.add_parser("instance-repair",
                         help="restore an instance's built-in profile bundles "
                              "(fixes 'cannot resolve profile bundle')")
@@ -19653,9 +21100,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--dry-run", dest="dry_run", action="store_true", help="report only")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_migrate)
+    sp = sub.add_parser("memory", help="内存/页缓存状况与回收")
+    sp.add_argument("--reclaim", action="store_true", help="立刻回收一次页缓存")
+    sp.set_defaults(func=cmd_memory)
     sp = sub.add_parser("tls", help="manage the HTTPS certificate and switch")
     sp.add_argument("action", choices=["status", "self-sign", "import", "enable",
-                                       "disable", "redirect", "keep-http"])
+                                       "disable", "redirect", "keep-http", "renew"])
     sp.add_argument("--cn", help="common name for self-sign (default: hostname)")
     sp.add_argument("--hosts", nargs="*", help="extra DNS names for the SAN list")
     sp.add_argument("--days", type=int, help="validity in days (default 825)")

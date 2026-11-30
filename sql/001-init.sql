@@ -176,3 +176,61 @@ CREATE TABLE IF NOT EXISTS site_tokens (
   revoked_at   INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_site_tokens_site ON site_tokens(site, subject);
+
+-- ── 状态收敛（docs/30）：实例/扩展的"意图、观测、事件"三类事实 ──────────
+-- 单一写者：desired 只由控制面写；runtime 只由执行者写；events 由发现者追加。
+CREATE TABLE IF NOT EXISTS instances_state (
+  name          TEXT PRIMARY KEY,
+  user          TEXT NOT NULL DEFAULT '',
+  port          INTEGER NOT NULL DEFAULT 0,
+  supervisor    TEXT NOT NULL DEFAULT 'openrc',   -- platform | openrc
+  desired_state TEXT NOT NULL DEFAULT 'stopped',  -- running | stopped
+  runtime_next  TEXT NOT NULL DEFAULT '',
+  updated_at    INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS instance_runtime (
+  name         TEXT PRIMARY KEY,
+  pid          INTEGER NOT NULL DEFAULT 0,
+  started_at   INTEGER NOT NULL DEFAULT 0,
+  runtime_used TEXT NOT NULL DEFAULT '',
+  live         INTEGER NOT NULL DEFAULT 0,
+  updated_at   INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS instance_events (
+  id     INTEGER PRIMARY KEY AUTOINCREMENT,
+  name   TEXT NOT NULL,
+  kind   TEXT NOT NULL,               -- start | stop | restart | fail | watchdog-restart
+  at     INTEGER NOT NULL,
+  by     TEXT NOT NULL DEFAULT '',    -- cli | admin | watchdog
+  reason TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_instance_events_name ON instance_events(name, at DESC);
+
+CREATE TABLE IF NOT EXISTS extensions_state (
+  name       TEXT PRIMARY KEY,
+  kind       TEXT NOT NULL DEFAULT 'jail',   -- jail | system
+  supervisor TEXT NOT NULL DEFAULT 'openrc',
+  enabled    INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS ext_runtime (
+  name       TEXT PRIMARY KEY,
+  pid        INTEGER NOT NULL DEFAULT 0,
+  started_at INTEGER NOT NULL DEFAULT 0,
+  live       INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS ext_events (
+  id     INTEGER PRIMARY KEY AUTOINCREMENT,
+  name   TEXT NOT NULL,
+  kind   TEXT NOT NULL,
+  at     INTEGER NOT NULL,
+  by     TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ext_events_name ON ext_events(name, at DESC);
