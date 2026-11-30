@@ -19075,7 +19075,7 @@ DOCTOR_HUMAN: dict[str, tuple[str, str, str]] = {
                                        "dsh-muctl instance restart <实例名>"),
     "state writer consistency": ("状态写者是否一致", "suggestion",
                                 "dsh-muctl instance status <实例名>"),
-    "instance supervision": ("实例守护（崩溃后会自动拉起）", "suggestion",
+    "instance supervision": ("实例守护（watchdog 兜底拉起）", "suggestion",
                              "dsh-muctl instance restart <实例名>"),
     "admin code": ("后台是否在跑旧代码", "blocking", "dsh-muctl sync"),
     "relay credentials": ("凭据服务（RESP 8098）", "blocking", "dsh-muctl sync"),
@@ -19894,25 +19894,21 @@ def doctor_checks(st: dict) -> list[dict]:
         add("state writer consistency", DOCTOR_PASS,
             "desired_state 只由控制面写；watchdog 只追加事件")
 
-    # 崩了会不会自动拉起？"unsupervised" 的实例不会 ✗（客户机上出现过 ✓ 现在 start 时自愈）
-    loose = [n for n in sorted(st["instances"])
-             if (st["instances"][n] or {}).get("state") == "running"
-             and instance_supervisor_mode(st, n) != "platform"
-             and not unit_is_supervised(n)]
-    watchdog_ok = os.path.exists("/run/dsh-mu-watchdog.pid") and unit_is_supervised("watchdog")
-    if not loose:
-        add("instance supervision", DOCTOR_PASS, "every running instance is supervised")
-    elif watchdog_ok:
-        # openrc 的 supervisor 会自己溜走 ✗ 但 watchdog 每 60 秒兜底 ✓
-        # 这种情况不该让用户看到"崩了不会自动拉起" ✗（已经不成立了 ✓）
+    # 崩溃后由谁拉起：P0 之后实例/扩展由平台直管，唯一兜底是 watchdog。
+    # （openrc 的 supervise-daemon 只在还没迁移的机器上存在，不再作为检查依据）
+    wd_pid = read_text("/run/dsh-mu-watchdog.pid") or ""
+    wd_alive = bool(wd_pid.strip()) and os.path.exists(f"/proc/{wd_pid.strip()}")
+    platform_inst = [n for n in sorted(st["instances"])
+                     if instance_supervisor_mode(st, n) == "platform"]
+    if wd_alive:
         add("instance supervision", DOCTOR_PASS,
-            f"{len(loose)} 个实例没有 openrc supervisor，但 watchdog 在跑（每 60 秒兜底 ✓）："
-            + ", ".join(loose[:4]) + (" …" if len(loose) > 4 else ""))
-    else:
+            f"watchdog 在跑（pid {wd_pid.strip()}）；{len(platform_inst)} 个平台直管实例由它兜底拉起")
+    elif platform_inst:
         add("instance supervision", DOCTOR_WARN,
-            f"{len(loose)} 个实例没有 supervisor（崩了不会自动拉起）："
-            + ", ".join(loose[:4]) + (" …" if len(loose) > 4 else ""),
-            "dsh-muctl sync   # 会拉起 dsh-mu-watchdog 兜底")
+            f"watchdog 不在跑，{len(platform_inst)} 个平台直管实例崩溃后不会自动拉起",
+            "dsh-muctl sync   # 拉起 dsh-mu-watchdog")
+    else:
+        add("instance supervision", DOCTOR_PASS, "没有平台直管实例，无需 watchdog 兜底")
 
     tree_here = os.path.isdir("/sys/fs/cgroup/dsh-mu")
     add("instance cgroup tree", DOCTOR_PASS if tree_here else DOCTOR_FAIL,

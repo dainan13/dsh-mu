@@ -1,7 +1,22 @@
 name: release
 
-# Tag a release with:  git tag v0.15.0 && git push origin v0.15.0
-# The tag is the version: vX.Y.Z must equal ./VERSION, otherwise the job stops.
+# Two ways to release - both end up in exactly the same place (a tag + a GitHub release):
+#
+#   1) Tag first (as before):
+#        git tag v1.9.343 && git push origin v1.9.343
+#      The tag IS the version: vX.Y.Z must equal ./VERSION, otherwise the job stops.
+#
+#   2) Click "Run workflow" (Actions -> release -> Run workflow):
+#      - leave "version" empty -> the workflow bumps VERSION/APKBUILD itself
+#        (patch by default, or minor/major via the `bump` input), commits it,
+#        creates the tag and publishes the release
+#      - or type a version -> that exact version is written into VERSION/APKBUILD,
+#        committed, tagged and released
+#
+# Notes
+#   * Pushes made with the default GITHUB_TOKEN do NOT trigger further workflows, so the
+#     tag created by path 2 does not start a second copy of this job.
+#   * The workflow refuses to reuse an existing tag.
 #
 # Every release carries THREE assets:
 #   dsh-mu.apk            <- stable name; this is what /releases/latest/download/ needs
@@ -21,8 +36,17 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version without the leading v (e.g. 0.15.0)"
-        required: true
+        description: "Version without the leading v (e.g. 1.9.344). Leave empty to auto-bump."
+        required: false
+        default: ""
+      bump:
+        description: "Auto-bump part when version is empty"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+        default: patch
       prerelease:
         description: "Mark as prerelease (then /releases/latest will NOT point here)"
         type: boolean
@@ -45,26 +69,75 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Decide the version (tag and VERSION must agree)
+      - name: Decide the version (tag push) or bump it (Run workflow)
         id: v
         run: |
           set -eu
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            RAW="${{ inputs.version }}"
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ "${{ github.event_name }}" = "push" ]; then
+            # ---- path 1: the tag decides; VERSION must already agree ----
+            V="${GITHUB_REF_NAME#v}"
+            case "$V" in
+              [0-9]*.[0-9]*.[0-9]*) ;;
+              *) echo "::error::tag version '$V' is not X.Y.Z"; exit 1 ;;
+            esac
+            FILE_V="$(cat VERSION)"
+            if [ "$V" != "$FILE_V" ]; then
+              echo "::error::tag says $V but VERSION says $FILE_V - bump VERSION first"; exit 1
+            fi
+            echo "version=$V" >> "$GITHUB_OUTPUT"
+            echo "::notice::building $V (from tag)"
+            exit 0
+          fi
+
+          # ---- path 2: the Run workflow button ----
+          RAW="$(printf '%s' "${{ inputs.version }}" | tr -d '[:space:]')"
+          if [ -n "$RAW" ]; then
+            V="${RAW#v}"
+            case "$V" in
+              [0-9]*.[0-9]*.[0-9]*) ;;
+              *) echo "::error::version '$V' is not X.Y.Z"; exit 1 ;;
+            esac
           else
-            RAW="${GITHUB_REF_NAME}"
+            CUR="$(cat VERSION)"
+            MAJ="${CUR%%.*}"; REST="${CUR#*.}"; MIN="${REST%%.*}"; PAT="${REST#*.}"
+            case "$CUR$MAJ$MIN$PAT" in
+              *[!0-9.]*|*..*) echo "::error::VERSION '$CUR' is not numeric X.Y.Z"; exit 1 ;;
+            esac
+            case "${{ inputs.bump }}" in
+              major) V="$((MAJ + 1)).0.0" ;;
+              minor) V="$MAJ.$((MIN + 1)).0" ;;
+              *)     V="$MAJ.$MIN.$((PAT + 1))" ;;
+            esac
           fi
-          V="${RAW#v}"
-          case "$V" in
-            [0-9]*.[0-9]*.[0-9]*) ;;
-            *) echo "::error::version '$V' is not X.Y.Z"; exit 1 ;;
-          esac
-          FILE_V="$(cat VERSION)"
-          if [ "$V" != "$FILE_V" ]; then
-            echo "::error::tag says $V but VERSION says $FILE_V - bump VERSION first"; exit 1
+
+          if git rev-parse -q --verify "refs/tags/v$V" >/dev/null; then
+            echo "::error::tag v$V already exists locally - pick another version"; exit 1
           fi
+          if [ -n "$(git ls-remote --tags origin "refs/tags/v$V")" ]; then
+            echo "::error::tag v$V already exists on origin - pick another version"; exit 1
+          fi
+
+          # write the version into the repo, commit, tag that commit
+          printf '%s\n' "$V" > VERSION
+          if [ -f packaging/APKBUILD ]; then
+            sed -i "s/^pkgver=.*/pkgver=$V/" packaging/APKBUILD
+          fi
+          if ! git diff --quiet; then
+            git add VERSION
+            [ -f packaging/APKBUILD ] && git add packaging/APKBUILD
+            git commit -m "chore(release): v$V"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+            echo "::notice::committed and pushed VERSION=$V"
+          else
+            echo "::notice::VERSION already $V - nothing to commit"
+          fi
+          git tag "v$V"
+          git push origin "v$V"
           echo "version=$V" >> "$GITHUB_OUTPUT"
-          echo "::notice::building $V"
+          echo "::notice::building $V (tag created by this workflow)"
 
       - name: Documentation and UI consistency (node is preinstalled on the runner)
         run: |
@@ -148,7 +221,7 @@ jobs:
           > `apk add <URL>` is not supported by apk-tools 3 - download first, then
           > install the local file (that is what the two lines above do).
 
-          Then create the platform (see README → 安装):
+          Then create the platform (see README -> installation):
 
           ```sh
           dsh-muctl install

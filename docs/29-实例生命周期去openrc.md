@@ -209,11 +209,13 @@ watchdog 进程启动时间与 /usr/local/sbin/dsh-muctl 的 mtime，必要时�
   修法：platform 用 sqlite，openrc 用 cgroup/端口；cell_state 统一走 instance_desired()
 ```
 
-尚未做（下一阶段）：
+收尾（1.9.343，2026-11-30）：
 
 ```text
-· doctor 里 openrc 类检查目前只是"对 platform 实例免疫"，尚未删除
-· /etc/init.d/dsh-mu-demo 是已删除实例的遗留单元，可清理
+· doctor 的「实例守护」不再看 openrc supervise-daemon，改为
+  "watchdog 是否在跑 + 平台直管实例由它兜底"（.61 / 135 实测 ✓）
+· /etc/init.d/dsh-mu-demo 遗留单元已删除（.61：rc-service stop/zap →
+  rc-update del → rm；/etc/init.d 下 dsh-mu-* 剩 9 个平台自身单元）
 ```
 
 ## 8. 迁移运行手册（.61 等生产机器用）
