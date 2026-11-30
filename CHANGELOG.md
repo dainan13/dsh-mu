@@ -1,3 +1,46 @@
+## 1.9.344（自 1.9.277 起的累计发布：状态收敛 + 升级/开机自恢复 + 客户机 135）
+
+> 上一次发版是 1.9.277；本版把 1.9.278–1.9.343 的累积改动一次发出去。
+
+**状态单一所有者（docs/30）**
+
+- sqlite 成为唯一状态库（instances_state / instance_runtime / instance_events /
+  extensions_state / ext_runtime / ext_events）；下线 instances/*/state.json、
+  platform-supervisor 标记、/run/dsh-mu/watchdog.json
+- 意图与事实分离：desired_state 只由控制面写，启动失败不再改写意图
+- 读路径统一切 sqlite：instance status / admin / doctor / watchdog；
+  「最近自动重启」改由 instance_events 派生
+- 新增 dsh-muctl state-dump 与 doctor「状态写者是否一致」
+
+**升级与开机自恢复（docs/31）**
+
+- ensure_admin_fresh：升级后可靠替换 admin 进程（flock 串行 + 重试 + 直接拉起兜底）
+- 运行时开机挂载：注册 dsh-muctl runtime；挂载先真试 loop（不再依赖 /sys/module 探测）
+- 出网规则开机装载：dsh-muctl egress restore + dsh-mu-egress 单元 + watchdog 自愈
+- 批量拉起限流：INSTANCE_START_RATE_N / INSTANCE_START_RATE_WINDOW（默认 2 台/10s）
+- 内存回收：MEM_RECLAIM_FREE_MB（默认 400）+ dsh-muctl memory [--reclaim]
+- 新增 dsh-muctl tls renew（有 certbot/acme.sh 时真续期，否则打印步骤）
+
+**P0：实例/扩展生命周期去 openrc**
+
+- 平台直管实例与 jail 型扩展（.70、.61、客户机 135 全部迁移完成，openrc 单元残留 0）
+- openrc 实例的状态判定回退到 cgroup/端口（platform 用 sqlite）
+- 迁移/回滚同时写 sqlite 的 supervisor（否则单元会被重建）
+- doctor「实例守护」改为 watchdog 判定，不再依赖 supervise-daemon
+
+**客户机 135**
+
+- 1.9.285 → 1.9.344；12 实例 + smb/ssh 扩展迁移 platform 直管
+- 清理 9 个孤儿 broker 进程；内存 4159 → 3499 MB
+- 页缓存实证：PVE 面板 86.71% → 52.51%（实例全程 running）
+
+**文档**
+
+- docs/30-状态模型与单一所有者.md
+- docs/31-升级与开机自恢复.md
+- docs/32-现场记录-2026-11-30.md
+- docs/29 / docs/26 / docs/05 同步更新
+
 ## 1.9.343（收尾：doctor 去掉 openrc 依赖；遗留单元清理）
 
 - doctor 的「实例守护」不再检查 openrc 的 supervise-daemon：
