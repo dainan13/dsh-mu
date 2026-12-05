@@ -5535,8 +5535,14 @@ def render_ext_locations() -> str:
         # 系统级扩展（service.kind=system）自己监听一个 admin socket，
         # 在 manifest 的 admin.socket 里声明；平台只为它渲染 /ext/<name>/ 代理。
         declared = str(((manifest.get("admin") or {}).get("socket")) or "").strip()
-        # manifest 里写相对名（如 "admin.sock"）时由平台拼目录；写绝对路径（系统级扩展）时直接用
-        sock = declared if declared.startswith("/") else ext_socket_path(name, "admin")
+        kind_now = str(((manifest.get("service") or {}).get("kind")) or "jail").strip()
+        # 系统级扩展自己绑声明的绝对路径；jail 型由 jail 约定路径（<admin_dir>/admin.sock）
+        if kind_now == "system" and declared.startswith("/"):
+            sock = declared
+        elif declared:
+            sock = ext_socket_paths(name)["admin"]
+        else:
+            sock = ""
         port = 0 if sock else ext_admin_port(manifest)
         if not sock and not port:
             continue
@@ -7487,22 +7493,24 @@ def cell_stop_instance(name: str, wait: float = 10.0) -> dict:
 
 
 def ext_reap_cgroup(name: str) -> int:
-    """清掉扩展 cgroup 里的残留进程（返回杀掉的个数）"""
+    """清掉扩展 cgroup 里的残留进程（返回杀掉的个数）
+
+    cgroup 伪文件只能**就地写**：以前这里用 atomic_write（临时文件 + rename）
+    写 cgroup.kill，rename 到伪文件必然失败且被 suppress 掉 → 进程根本没被杀，
+    于是 `ext restart` 变成空操作（进程还是旧的，版本升级后后台还是旧代码）。
+    统一走 cgroup_kill（就地写 cgroup.kill，失败时 freeze+pids.max+逐个 kill 兜底）。
+    """
     cg = f"{EXT_CGROUP_PARENT}/{name}"
-    pids = []
-    with contextlib.suppress(OSError):
-        pids = [int(x) for x in (read_text(f"{cg}/cgroup.procs") or "").split() if x.isdigit()]
+    if not os.path.isdir(cg):
+        return 0
+    pids = cgroup_members(cg)
     if not pids:
         return 0
-    with contextlib.suppress(OSError):
-        atomic_write(f"{cg}/cgroup.kill", "1", mode=0o644)
-    deadline = time.time() + 6
-    while time.time() < deadline:
-        with contextlib.suppress(OSError):
-            if not (read_text(f"{cg}/cgroup.procs") or "").strip():
-                break
-        time.sleep(0.2)
-    return len(pids)
+    empty, left = cgroup_kill(cg, wait=6.0)
+    if not empty:
+        # port/socket 兜底：cgroup 里还有残留时至少把监听者干掉
+        info(f"ext {name}: cgroup kill left {left} pid(s)")
+    return len(pids) - len(left)
 
 
 def cell_start_instance(name: str) -> None:
@@ -7976,12 +7984,33 @@ def socket_probe(path: str) -> str:
         return "refused" if isinstance(exc, ConnectionRefusedError) else str(exc)[:40]
 
 
+def _api_sock(name: str, manifest: dict) -> str:
+    """扩展 API socket 的实际路径（jail 型固定在 <api_dir>/api.sock）"""
+    kind = str(((manifest.get("service") or {}).get("kind")) or "jail").strip()
+    if kind == "system":
+        declared = str(((manifest.get("service") or {}).get("socket")) or "").strip()
+        if declared.startswith("/"):
+            return declared
+        return ext_socket_path(name, "api")
+    return ext_socket_paths(name)["api"]
+
+
 def _admin_sock(name: str, manifest: dict) -> str:
-    """扩展 admin socket 的实际路径（manifest 写绝对路径时直接用它）"""
-    declared = str(((manifest.get("admin") or {}).get("socket")) or "").strip()
-    if declared.startswith("/"):
-        return declared
-    return ext_socket_path(name, "admin")
+    """扩展 admin socket 的**实际**路径。
+
+    jail 型扩展的 socket 由 jail 按 /run/dsh-mu/ext/<name>/{admin,api}/ 约定创建，
+    扩展本身绑定的是平台传进去的 env 路径 —— 此时 manifest 里的绝对路径只是"声明"，
+    不能拿它当实际路径（否则反代与 doctor 会指向一个不存在的 socket）。
+    只有 service.kind=system 的扩展（不经 jail）才自己绑定声明的绝对路径。
+    """
+    kind = str(((manifest.get("service") or {}).get("kind")) or "jail").strip()
+    if kind == "system":
+        declared = str(((manifest.get("admin") or {}).get("socket")) or "").strip()
+        if declared.startswith("/"):
+            return declared
+        return ext_socket_path(name, "admin")
+    # jail 型：路径由 jail 约定，永远在 <admin_dir>/admin.sock
+    return ext_socket_paths(name)["admin"]
 
 
 def ext_status(name: str) -> str:
@@ -8095,16 +8124,23 @@ def ext_import_bundles(manifest: dict) -> list[str]:
             assets.pop(old_spec, None)
             info(f"extension {manifest['name']}: replaced bundle {old_spec} -> {spec}")
         policy = st.setdefault(PLUGIN_POLICY_KEY, {})
-        if name in policy:
-            policy[name]["spec"] = spec
+        # 扩展随包提供的客户端插件必须真正下发到实例 profile。
+        # 以前只登记了 asset 而没打开 push/preinstall，jail 型扩展（不像 system 型
+        # 那样走 install_ext_plugin_dir）的插件就永远不上屏：profile 里没有、
+        # 实例里也看不到这个功能 —— 直到有人在插件市场手动装一次。
+        row = policy.setdefault(name, {"name": name})
+        # 只开 push/preinstall：扩展插件要能自动下发到已有与新建实例。
+        # 不能设 protected —— 受保护插件在实例里是**只读挂载**，会让用户在 DSH 里
+        # 跑 pnpm 装任何东西都 EBUSY（doctor 也有专门一条 WARN 报这个）。
+        row.update({"name": name, "spec": spec, "push": True, "preinstall": True,
+                    "protected": False, "managed_by": str(manifest["name"])})
         unchanged = (assets.get(spec) or {}).get("sha256") == digest
         assets[spec] = {"name": name, "version": doc.get("version"), "file": target,
                         "sha256": digest, "source": "apk",
                         "managed_by": str(manifest["name"]),
                         "fetched_at": int(time.time())}
-        if not unchanged:
-            save_state(st)
-            imported.append(f"{name} {doc.get('version')}")
+        save_state(st)
+        imported.append(f"{name} {doc.get('version')}")
     return imported
 
 
@@ -8452,8 +8488,16 @@ def install_package_direct(name: str, pkg: str, asset: dict) -> tuple[bool, str]
     try:
         with tarfile.open(file_path, "r:gz") as tf:
             tf.extractall(tmp)  # noqa: S202 - our own cache, root-only
-        entries = [e for e in os.listdir(tmp) if e != "package.json" or True]
-        root = os.path.join(tmp, "package") if os.path.isdir(os.path.join(tmp, "package")) else tmp
+        entries = [e for e in os.listdir(tmp) if not e.startswith(".")]
+        root = tmp
+        if os.path.isdir(os.path.join(tmp, "package")):
+            root = os.path.join(tmp, "package")           # npm 包：package/
+        elif len(entries) == 1 and os.path.isdir(os.path.join(tmp, entries[0])):
+            # GitHub codeload tarball：<repo>-<ref>/ 单层目录。
+            # 以前只认 package/，于是 GitHub 来源的插件会被解到
+            # node_modules/<pkg>/<repo>-<ref>/，package.json 在下一层 →
+            # 版本永远读成 "?"，每次 sync 都重装一遍（还会把用户升级过的版本降级）。
+            root = os.path.join(tmp, entries[0])
         if not os.path.isdir(root):
             return False, "tarball layout unexpected"
         uid, gid = int(load_state()["instances"][name].get("uid", 0)), \
@@ -8565,13 +8609,28 @@ def install_phase(st: dict, name: str, phases: set[str]) -> list[str]:
                  ("push" in phases and row.get("push"))
         if not wanted:
             continue
+        # 策略键可能是包名，也可能是 "github:owner/repo" 这类 spec ——
+        # 一律解析成真实包名再去比对 node_modules：否则
+        #   · asset_by_name 找不到资产 → want_version 为空
+        #   · installed_package_version 查错路径 → 版本读成 "?"（每次 sync 都重装一遍）
         spec, asset = asset_by_name(st, pkg)
+        pkg = str((asset or {}).get("name") or row.get("name") or pkg)
         want_version = str((asset or {}).get("version") or "")
         # Version, not just the package name: an extension can ship a newer bundle while
         # the profile still holds the old copy (that used to be silently skipped).
         have_version = installed_package_version(name, pkg) if pkg in have else ""
         if pkg in have and (not want_version or have_version == want_version):
             continue
+        # 平台推送的资产可能比实例里已装的更旧（例：用户在 DSH 里升级过 1.3.0，
+        # 而扩展仍随包 1.2.0）→ 推送不能把用户装的新版本"降级回去"。
+        if pkg in have and want_version and have_version:
+            try:
+                if version_tuple(have_version) > version_tuple(want_version):
+                    info(f"{name}: keeping {pkg} {have_version} "
+                         f"(newer than pushed {want_version})")
+                    continue
+            except (TypeError, ValueError):
+                pass
         if pkg in have:
             info(f"{name}: upgrading {pkg} {have_version or '?'} -> {want_version}")
         else:
@@ -11843,6 +11902,17 @@ def cmd_ext(args):
 
     if action in ("start", "stop", "restart"):
         svc = f"dsh-mu-ext-{name}"
+        if ext_platform_mode(name):
+            # 平台直管：没有 init.d 单元，rc-service 会报 "service does not exist"
+            # （虽然后面的平台路径仍能起来，但日志噪音会误导人）
+            if action in ("stop", "restart"):
+                stop_ext_platform(name)
+            if action in ("start", "restart"):
+                ok = start_ext_platform(name)
+                info(f"{name}: {'running' if ok else 'not running'} (platform supervisor)")
+            else:
+                info(f"{name}: stopped (platform supervisor)")
+            return 0
         if action in ("stop", "restart"):
             # Same openrc trap as instances: a supervisor that ignores SIGTERM leaves the
             # unit marked "started", and every later start answers "has already been
@@ -19527,8 +19597,8 @@ def doctor_checks(st: dict) -> list[dict]:
                 f"{socket_probe(_admin_sock(name, manifest))} -- /ext/{name}/ cannot work",
                 f"dsh-muctl ext restart {name}   (and check ext logs {name})")
         elif str(((manifest.get("service") or {}).get("socket") or "")).strip() \
-                and not os.path.exists(ext_socket_path(name, "api")):
-            sock = ext_socket_path(name, "api")
+                and not os.path.exists(_api_sock(name, manifest)):
+            sock = _api_sock(name, manifest)
             add(f"ext {name}", DOCTOR_WARN,
                 f"service running but the socket {sock} has not appeared",
                 "the appliance must bind the path from service.socket, inside /run/dsh-mu-ext/api")

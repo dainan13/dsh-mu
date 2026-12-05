@@ -201,6 +201,29 @@ jobs:
               rest = text[m.end():]
               nxt = re.search(r"^##\s", rest, re.M)
               body = (rest[: nxt.start()] if nxt else rest).strip()
+
+          # Release 说明只讲了产品本身（见 docs/33-发布与文档规范.md）。
+          # 万一 CHANGELOG 里混进了机器标识/现场数字，这里按行过滤掉，作为最后一道防线。
+          SENSITIVE = re.compile(
+              r"(\b\d{1,3}(\.\d{1,3}){3}\b)"                      # IPv4
+              r"|(\.61\b|\.70\b|\.135\b)"                        # 机器别名
+              r"|(客户机|客户环境|现场|PVE|pve3|harness-test)"          # 客户/虚拟化平台
+              r"|(/root/|/var/log/|nohup\b)"                          # 现场路径与命令
+              r"|(caotianyuan|dainan|duanzebing|guozhenzhen|lidian"
+              r"|lishaoxing|liutao|wanghaonan|wenzhaoxing|wukai"
+              r"|xingwang|xupengzhuo|gina)\b",                       # 实例名
+              re.I,
+          )
+          if body:
+              kept, dropped = [], 0
+              for line in body.splitlines():
+                  if SENSITIVE.search(line):
+                      dropped += 1
+                      continue
+                  kept.append(line)
+              body = "\n".join(kept).strip()
+              if dropped:
+                  print(f"> 说明：发布说明已按 docs/33 过滤 {dropped} 行机器/现场相关信息。\n")
           if not body:
               body = f"_(no CHANGELOG section for {want})_"
           print(body)

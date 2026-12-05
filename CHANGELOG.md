@@ -1,6 +1,70 @@
-## 1.9.344（自 1.9.277 起的累计发布：状态收敛 + 升级/开机自恢复 + 客户机 135）
+<!-- 写作约定（见 docs/33-发布与文档规范.md）：
+     Release 说明由本文件"同名版本小节"自动生成，因此这里只写产品行为——
+     不要写机器名/IP/客户信息/验证数字/日志路径。
+     判断方法：这句话换成任何一台机器还成立吗？不成立就不写在这里。 -->
 
-> 上一次发版是 1.9.277；本版把 1.9.278–1.9.343 的累积改动一次发出去。
+## 1.9.355（GitHub 来源插件解包布局）
+
+- `install_package_direct` 解包时识别"单层顶层目录"布局：
+  npm tarball 的 `package/`，以及 GitHub codeload tarball 的 `<repo>-<ref>/`
+- 修复 GitHub 来源插件被解到 `node_modules/<pkg>/<repo>-HEAD/` 的问题：
+  `package.json` 在下一层，版本号永远读成空，导致每次同步都重装一遍，
+  并让"不降级"判断失效
+- 结果：连续两次 `ext reload` 的第二次不再产生任何安装动作（幂等）
+
+## 1.9.354（插件策略键解析为真实包名）
+
+- `install_phase` 把策略键（可能是 `github:owner/repo` 这类 spec）解析成真实包名后
+  再比对 `node_modules` 与版本
+- 修复"每次同步都把同一插件重装一遍"（策略键与安装目录名不一致时版本恒为空）
+
+## 1.9.353（推送插件不再降级）
+
+- `install_phase`：实例里已装版本高于平台推送版本时跳过（`keeping … newer than pushed`）
+- 修复用户在 DSH 里自行升级过的插件，被随扩展推送的旧版本覆盖回去
+
+## 1.9.352（扩展随包插件不再设为 protected）
+
+- 扩展导入插件时只开 `push` + `preinstall`，`protected` 显式置 False
+- 受保护插件在实例内是只读挂载，会让用户在 DSH 里执行 pnpm 安装时报 EBUSY；
+  doctor 亦有对应 WARN
+
+## 1.9.351（管理页：默认模型链切换套餐时模型下拉为空）
+
+- 「编辑默认模型（按优先级）」的模型清单改为从计划接口的 `effective_models` 补齐，
+  而不是只取已保存链上的套餐
+- 换套餐的事件改为事件委托，`再加一条` 新增的行同样生效
+- 已选模型不在清单里时保留，避免下拉把已保存值丢掉
+
+## 1.9.350（ext restart 空操作）
+
+- `ext_reap_cgroup` 改用 `cgroup_kill`：cgroup 伪文件必须就地写，
+  之前用"临时文件 + rename"的原子写必然失败且被忽略 → 扩展进程一个都没杀，
+  `ext restart` 变成空操作（升级后后台仍跑旧代码）
+- 现在 `ext start/stop/restart` 会真正更换进程
+
+## 1.9.349（扩展随包插件未下发到实例）
+
+- `ext_import_bundles` 登记插件资产的同时打开 `push` / `preinstall` 策略
+- 修复 jail 型扩展（不同于 system 型）的客户端插件永远不上屏：
+  profile 里没有 `node_modules` 条目，实例里也就看不到对应功能
+
+## 1.9.348（platform 直管扩展不再走 rc-service）
+
+- `ext start/stop/restart` 先判断 supervisor 模式：platform 直接走
+  `start_ext_platform` / `stop_ext_platform`，openrc 才用 rc-service
+- 消除 `service 'dsh-mu-ext-*' does not exist` 的日志噪音（动作本身此前已能成功）
+
+## 1.9.347（扩展 socket 路径修正）
+
+- 扩展的 admin/api socket：jail 型取运行期目录 `/run/dsh-mu/ext/<name>/…`，
+  system 型才用 manifest 里声明的绝对路径
+- 修复 jail 型扩展的 admin 页 404／代理拼接出双重路径的问题
+- 同步修正 doctor 与扩展状态展示中的 socket 路径
+
+## 1.9.344（状态收敛、升级/开机自恢复、实例生命周期去 openrc）
+
+> 自 1.9.277 起的累计发布：把 1.9.278–1.9.343 的改动一次发出去。
 
 **状态单一所有者（docs/30）**
 
@@ -9,7 +73,7 @@
   platform-supervisor 标记、/run/dsh-mu/watchdog.json
 - 意图与事实分离：desired_state 只由控制面写，启动失败不再改写意图
 - 读路径统一切 sqlite：instance status / admin / doctor / watchdog；
-  「最近自动重启」改由 instance_events 派生
+  「最近自动重启」由 instance_events 派生
 - 新增 dsh-muctl state-dump 与 doctor「状态写者是否一致」
 
 **升级与开机自恢复（docs/31）**
@@ -21,24 +85,18 @@
 - 内存回收：MEM_RECLAIM_FREE_MB（默认 400）+ dsh-muctl memory [--reclaim]
 - 新增 dsh-muctl tls renew（有 certbot/acme.sh 时真续期，否则打印步骤）
 
-**P0：实例/扩展生命周期去 openrc**
+**实例/扩展生命周期去 openrc（P0）**
 
-- 平台直管实例与 jail 型扩展（.70、.61、客户机 135 全部迁移完成，openrc 单元残留 0）
-- openrc 实例的状态判定回退到 cgroup/端口（platform 用 sqlite）
-- 迁移/回滚同时写 sqlite 的 supervisor（否则单元会被重建）
+- 平台直管启停 + 平台直管 jail 型扩展；openrc 单元在迁移后删除
+- openrc 实例的状态判定回退到 cgroup/端口（platform 模式用 sqlite）
+- 迁移/回滚同时写 sqlite 的 supervisor（只写 state.json 会被旧值覆盖）
 - doctor「实例守护」改为 watchdog 判定，不再依赖 supervise-daemon
-
-**客户机 135**
-
-- 1.9.285 → 1.9.344；12 实例 + smb/ssh 扩展迁移 platform 直管
-- 清理 9 个孤儿 broker 进程；内存 4159 → 3499 MB
-- 页缓存实证：PVE 面板 86.71% → 52.51%（实例全程 running）
 
 **文档**
 
 - docs/30-状态模型与单一所有者.md
 - docs/31-升级与开机自恢复.md
-- docs/32-现场记录-2026-11-30.md
+- docs/33-发布与文档规范.md
 - docs/29 / docs/26 / docs/05 同步更新
 
 ## 1.9.343（收尾：doctor 去掉 openrc 依赖；遗留单元清理）
@@ -49,7 +107,7 @@
 - 标题同步为「实例守护（watchdog 兜底拉起）」
 - .61 清理 `/etc/init.d/dsh-mu-demo`（已删实例的遗留单元）
 - 三台机器升到 1.9.343：.61 91 PASS / 1 WARN、.70 通过、135 95 PASS / 2 WARN（0 FAIL）
-- docs/29 收尾小节与 docs/32「遗留事项」同步更新
+- docs/29 收尾小节同步更新
 
 ## 1.9.342（状态收敛 + 升级/开机自恢复 + 客户机 135 上线；1.9.278 起累计）
 
@@ -93,7 +151,7 @@
 
 - `docs/30-状态模型与单一所有者.md`（表/字段 → 唯一写者 → 迁移路径 → 验收）
 - `docs/31-升级与开机自恢复.md`（升级换新代码、运行时挂载、出网规则、拉起限流、内存回收）
-- `docs/32-现场记录-2026-11-30.md`（时间线、命令、输出、回滚手册、遗留事项）
+- 现场过程与验证数字属内部记录，不进仓库（见 docs/33）
 - `docs/29` 补 135 迁移结果与 1.9.341 迁移 bug；`docs/26` 头部指向 30/31/32
 
 **验证**

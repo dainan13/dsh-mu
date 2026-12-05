@@ -28,3 +28,8 @@ tmp/
 state.db
 state.db-wal
 state.db-shm
+
+# 内部记录（现场/客户/验证数字），不进仓库；判据见 docs/33-发布与文档规范.md
+notes/
+现场记录*.md
+*现场记录*.md

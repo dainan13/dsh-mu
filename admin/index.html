@@ -6423,21 +6423,25 @@ function wireDoctorBadge(summary) {
       const [c, p] = await Promise.all([api('default-chain'), api('plans')]);
       chain = c.chain || [];
       plans = p.plans || [];
-      chain.forEach(r => { if (r.plan) modelsByPlan[r.plan] = r.models || []; });
-      // 链里没覆盖到的套餐，也尽量补上模型清单
+      // 链里已有的套餐：后端直接给了 models
+      chain.forEach(r => { if (r.plan && (r.models || []).length) modelsByPlan[r.plan] = [...r.models]; });
+      // 其余套餐：从 plans 的 effective_models 补齐（切换套餐时下拉才有内容）。
+      // 以前这里只认 chain 上的套餐 → 换到链里没有的套餐时，模型下拉只剩「任意模型」，
+      // 保存后重新打开才出现（因为那次保存把它写进了 chain）。
+      const idsOf = (r) => {
+        const raw = (r && (r.effective_models || r.models)) || [];
+        return raw.map(m => (typeof m === 'string' ? m : (m && m.id) || '')).filter(Boolean);
+      };
       for (const r of plans) {
-        if (modelsByPlan[r.id]) continue;
-        try {
-          const c2 = await api('default-chain');
-          (c2.chain || []).forEach(x => { if (x.plan) modelsByPlan[x.plan] = x.models || []; });
-        } catch (e) { /* ignore */ }
-        break;
+        const ids = idsOf(r);
+        if (ids.length) modelsByPlan[r.id] = ids;
       }
     } catch (e) { /* keep empty */ }
     window.__chainModels = modelsByPlan;
 
     const modelSelect = (planId, current) => {
-      const ids = modelsByPlan[planId] || [];
+      const ids = [...(modelsByPlan[planId] || [])];
+      if (current && !ids.includes(current)) ids.unshift(current);
       return `<select class="select mono" data-chain-model style="width:230px">
         <option value="">任意模型（套餐默认）</option>
         ${ids.map(id => `<option value="${esc(id)}"${id === current ? ' selected' : ''}>${esc(id)}</option>`).join('')}
@@ -6463,16 +6467,24 @@ function wireDoctorBadge(summary) {
              <button class="btn primary" onclick="submitChain()">保存</button>`,
     });
     window.__chainPlans = plans;
-    // 换套餐时，模型下拉跟着换成该套餐的模型清单
-    document.querySelectorAll('#modalRoot [data-chain-plan]').forEach(sel => {
-      sel.addEventListener('change', () => {
+    // 换套餐时，模型下拉跟着换成该套餐的模型清单。
+    // 用事件委托挂在 modal 根上：这样 addChainRow() 之后新增的行也自动生效
+    // （以前只给打开时已存在的行绑监听，新加的行切套餐永远只有「任意模型」）。
+    const modalRoot = document.getElementById('modalRoot');
+    if (modalRoot && !window.__chainDelegated) {
+      window.__chainDelegated = true;
+      modalRoot.addEventListener('change', (ev) => {
+        const sel = ev.target && ev.target.closest ? ev.target.closest('[data-chain-plan]') : null;
+        if (!sel) return;
         const modelSel = sel.parentElement.querySelector('[data-chain-model]');
         if (!modelSel) return;
+        const keep = modelSel.value || '';
         const ids = (window.__chainModels || {})[sel.value] || [];
+        const list = keep && !ids.includes(keep) ? [keep, ...ids] : ids;
         modelSel.innerHTML = '<option value="">任意模型（套餐默认）</option>'
-          + ids.map(id => `<option value="${esc(id)}">${esc(id)}</option>`).join('');
+          + list.map(id => `<option value="${esc(id)}"${id === keep ? ' selected' : ''}>${esc(id)}</option>`).join('');
       });
-    });
+    }
   };
   window.addChainRow = function () {
     const box = document.getElementById('chainRows');
