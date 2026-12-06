@@ -1,0 +1,165 @@
+# 扩展包仓库的 release 工作流模板（复制到 .github/workflows/release.yml）
+#
+# 与主项目（dsh-mu）的 release 工作流同一套用法：
+#   · Actions → release → Run workflow，三个输入：version / bump / prerelease
+#   · 或者 push 一个 v<版本> 的 tag
+#   · 产物：<稳定名>.apk + <包名>-<版本>-r0.apk + SHA256SUMS
+#
+# 与主项目唯一的实质差别：**版本源是 manifest.json，不是 VERSION**
+#   扩展仓库不要再建 VERSION 文件（三份副本必然有人忘记同步）。
+#
+# 复制后只需改本文件顶部 env 里的两行：PKG_NAME / STABLE_ASSET。
+
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without the leading v (e.g. 0.1.42). Leave empty to auto-bump."
+        required: false
+        default: ""
+      bump:
+        description: "Auto-bump part when version is empty"
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      prerelease:
+        description: "Mark as prerelease (then /releases/latest will NOT point here)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PKG_NAME: dsh-mu-smb-ext            # ← 改成你的 apk 包名（与 APKBUILD 的 pkgname 一致）
+  STABLE_ASSET: dsh-mu-smb-ext.apk    # ← 稳定资产名（/releases/latest/download/ 用它）
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Decide the version
+        id: v
+        run: |
+          set -eu
+          CUR=$(python3 -c "import json;print(json.load(open('manifest.json'))['version'])")
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            V="${GITHUB_REF_NAME#v}"
+            case "$V" in
+              *[!0-9.]*|*..*) echo "::error::tag version '$V' is not X.Y.Z"; exit 1 ;;
+            esac
+            [ "$V" = "$CUR" ] || { echo "::error::tag says $V but manifest says $CUR - bump manifest.json first"; exit 1; }
+            echo "::notice::building $V (from tag)"
+          elif [ -n "${{ inputs.version }}" ]; then
+            V="${{ inputs.version }}"
+            case "$V" in
+              *[!0-9.]*|*..*) echo "::error::input version '$V' is not X.Y.Z"; exit 1 ;;
+            esac
+            echo "::notice::building $V (explicit input)"
+          else
+            IFS=. read -r A B C <<EOF
+          $CUR
+          EOF
+            case "${{ inputs.bump }}" in
+              major) V="$((A+1)).0.0" ;;
+              minor) V="$A.$((B+1)).0" ;;
+              *)     V="$A.$B.$((C+1))" ;;
+            esac
+            echo "::notice::building $V (auto-bump from $CUR)"
+          fi
+          if git rev-parse -q --verify "refs/tags/v$V" >/dev/null; then
+            echo "::error::tag v$V already exists - pick another version"; exit 1
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Sync manifest.json + APKBUILD
+        run: |
+          python3 - "${{ steps.v.outputs.version }}" <<'PY'
+          import json, re, sys
+          v = sys.argv[1]
+          d = json.load(open("manifest.json"))
+          prev = d.get("version")
+          d["version"] = v
+          with open("manifest.json", "w", encoding="utf-8") as fh:
+              json.dump(d, fh, ensure_ascii=False, indent=2)
+              fh.write("\n")
+          s = open("APKBUILD", encoding="utf-8").read()
+          s = re.sub(r"^pkgver=.*$", f"pkgver={v}", s, flags=re.M)
+          open("APKBUILD", "w", encoding="utf-8").write(s)
+          print(f"manifest {prev} -> {v}; APKBUILD pkgver -> {v}")
+          PY
+
+      - name: Check versions agree
+        run: |
+          set -eu
+          M=$(python3 -c "import json;print(json.load(open('manifest.json'))['version'])")
+          P=$(sed -n 's/^pkgver=//p' APKBUILD)
+          [ "$M" = "$P" ] || { echo "::error::manifest=$M APKBUILD=$P - they must match"; exit 1; }
+
+      - name: Build apk
+        run: sh pack-apk.sh
+
+      - name: Stage release assets
+        run: |
+          set -eu
+          V="${{ steps.v.outputs.version }}"
+          APK=$(ls dist/*"$V"*.apk | head -1)
+          cp "$APK" "dist/${STABLE_ASSET}"
+          ( cd dist && sha256sum "${STABLE_ASSET}" "$(basename "$APK")" > SHA256SUMS )
+          cat dist/SHA256SUMS
+
+      - name: Extract CHANGELOG section
+        run: |
+          python3 - "${{ steps.v.outputs.version }}" <<'PY'
+          import re, sys
+          v = sys.argv[1]
+          lines = open("CHANGELOG.md", encoding="utf-8").read().splitlines()
+          out, on = [], False
+          for line in lines:
+              if re.match(rf"^##\s+{re.escape(v)}(\s|$|[（(])", line):
+                  on = True
+                  continue
+              if on and re.match(r"^##\s", line):
+                  break
+              if on:
+                  out.append(line)
+          body = "\n".join(out).strip() or f"_no CHANGELOG section for {v}_"
+          open("body.md", "w", encoding="utf-8").write(body + "\n")
+          print(body[:400])
+          PY
+
+      - name: Commit + tag
+        run: |
+          set -eu
+          V="${{ steps.v.outputs.version }}"
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add manifest.json APKBUILD
+          git diff --cached --quiet || git commit -m "chore(release): v$V"
+          git tag "v$V"
+          git push origin "HEAD:${{ github.event.repository.default_branch }}" "v$V"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          V="${{ steps.v.outputs.version }}"
+          PRE=""
+          if [ "${{ inputs.prerelease }}" = "true" ]; then PRE="--prerelease"; fi
+          gh release create "v$V" \
+            "dist/${STABLE_ASSET}" dist/*"$V"*.apk dist/SHA256SUMS \
+            --title "v$V" --notes-file body.md $PRE

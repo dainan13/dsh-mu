@@ -12,6 +12,15 @@
   并让"不降级"判断失效
 - 结果：连续两次 `ext reload` 的第二次不再产生任何安装动作（幂等）
 
+**文档**
+
+- 新增 `docs/35-扩展包仓库规范.md`：扩展仓库的目录结构、两个版本号（扩展/插件）
+  的纪律、构建产物与 .gitignore、发布资产三件套、提交前自查清单；
+  含"在 GitHub 网页发起 Release"的步骤与工作流模板（版本源为 manifest.json）
+- `docs/33-发布与文档规范.md` 增加「在 GitHub 网页上发起一次 Release（主项目）」
+- 新增 `docs/snippets/extension-release.yml`：扩展仓库可直接复制的 release 工作流
+  （版本源 manifest.json；已通过 shell / python 语法检查）
+
 ## 1.9.354（插件策略键解析为真实包名）
 
 - `install_phase` 把策略键（可能是 `github:owner/repo` 这类 spec）解析成真实包名后
