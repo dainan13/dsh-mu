@@ -69,14 +69,20 @@ if (docs.length === 0) bad('no markdown files found');
   const parserBlock = cli.slice(cli.indexOf('def build_parser'));
   const subcommands = new Set([...parserBlock.matchAll(/add_parser\(\s*"([\w-]+)"/g)].map((m) => m[1]));
   // instance/user sub-subcommands share a namespace with the top level
-  const documented = new Set();
+  // 记下"哪个文件哪一行写了哪个未知子命令"：只报名字时，改的人还得全仓 grep 一遍
+  const documented = new Map();
   for (const doc of docs) {
-    for (const m of read(doc).matchAll(/dsh-muctl\s+([a-z][\w-]*)/g)) documented.add(m[1]);
+    read(doc).split('\n').forEach((line, i) => {
+      for (const m of line.matchAll(/dsh-muctl\s+([a-z][\w-]*)/g)) {
+        if (!documented.has(m[1])) documented.set(m[1], []);
+        documented.get(m[1]).push(`${doc}:${i + 1}`.replace(/^\.\//, ''));
+      }
+    });
   }
-  const unknown = [...documented].filter((c) => !subcommands.has(c));
+  const unknown = [...documented.keys()].filter((c) => !subcommands.has(c));
   if (subcommands.size === 0) bad('could not parse the CLI subcommands');
   else if (unknown.length === 0) ok(`every documented dsh-muctl subcommand exists (${documented.size} checked)`);
-  else bad(`documented but not implemented: ${unknown.join(', ')}`);
+  else bad(`documented but not implemented: ${unknown.map((c) => `${c} (at ${documented.get(c).slice(0, 3).join(', ')})`).join('; ')}`);
 }
 
 // 3 ---------------------------------------------- documented tests must exist
