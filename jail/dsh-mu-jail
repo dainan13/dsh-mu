@@ -68,6 +68,9 @@ fi
 : "${PROBE_JAIL:=/opt/dsh-mu-probe}"
 : "${PROBE:=1}"
 : "${PROBE_HEARTBEAT_S:=30}"
+# conf 里的 NODE_OPTIONS 只是 shell 变量；后面会 exec unshare/chroot，
+# 不 export 就会在子进程里丢掉（实例里 --max-old-space-size 因此曾经不生效）
+[ -n "${NODE_OPTIONS:-}" ] && export NODE_OPTIONS || true
 BUNDLED_PLUGINS_JAIL=/opt/dsh-mu-plugins
 PROBE_HOST="${PROBE_HOST:-/usr/local/lib/dsh-mu/probe}"
 PROBE_JAIL=/opt/dsh-mu-probe

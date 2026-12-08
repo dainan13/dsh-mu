@@ -4167,7 +4167,8 @@ function wireDoctorBadge(summary) {
         <label class="field"><span class="label">CPU 核数</span>
           <input class="input mono" id="qCpu" value="${coreNow ? coreNow.toFixed(1) : ''}" placeholder="例如 1（空=不限）"></label>
         <label class="field"><span class="label">内存 MB</span>
-          <input class="input mono" id="qMem" value="${memNow || ''}" placeholder="例如 1536（空=不限）"></label>
+          <input class="input mono" id="qMem" value="${memNow || ''}" placeholder="例如 2048（空=不限）">
+          <span class="hint">超过会被内核回收/终止。软限自动按硬限推导（预留 200MiB～2GiB）</span></label>
         <label class="field"><span class="label">进程数上限</span>
           <input class="input mono" id="qPids" value="${lim.pids_max || ''}" placeholder="例如 512（空=不限）"></label>
         <label class="field span-2"><span class="label">出网策略</span>
@@ -6102,9 +6103,9 @@ function wireDoctorBadge(summary) {
         ['对外访问与网关', ['gateway_host', 'gateway_listen', 'gateway_mode', 'admin_listen',
                             'tls_enabled', 'tls_keep_http', 'tls_redirect']],
         ['实例网络与端口', ['instance_egress', 'instance_egress_allow', 'port_range', 'uid_base']],
-        ['实例资源与权限', ['default_cpu_max', 'default_mem_max', 'default_mem_high',
+        ['实例资源与权限', ['default_cpu_max', 'default_mem_max',
                             'default_pids_max', 'instance_permission_mode', 'instance_keep_caps',
-                            'instance_run_uid']],
+                            'instance_run_uid', 'instance_heap_mb']],
         ['日志、探针与诊断', ['log_max_mb', 'log_keep', 'startup_reports_keep', 'probe',
                               'probe_heartbeat_s']],
         ['模型、插件与转发', ['default_provider', 'hide_builtin_deepseek', 'models_native',

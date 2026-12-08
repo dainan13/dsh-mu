@@ -3030,6 +3030,14 @@ class Handler(BaseHTTPRequestHandler):
             for key, value in updates.items():
                 if value is not None:
                     inst[key] = value
+            # 软限由硬限推导（不暴露给用户）：Node 的默认堆上限看 memory.high，
+            # 所以硬限一变就必须重算，否则"改内存配额"实际不生效。
+            try:
+                hard = int(str(inst.get("mem_max") or "0"))
+                if hard > 0:
+                    inst["mem_high"] = str(mu.derive_mem_high(hard))
+            except (TypeError, ValueError):
+                pass
             mu.save_state(st)
             mu.sync_all(mu.load_state())
             applied = mu.apply_limits_live(dict(inst, name=target))

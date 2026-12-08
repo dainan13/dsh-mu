@@ -207,14 +207,14 @@ CONF_SCHEMA: list[tuple[str, str, str, object, str]] = [
      "实例端口区间（含两端），实例只监听 127.0.0.1"),
     ("UID_BASE", "uid_base", "int", 60000,
      "INSTANCE_RUN_UID=auto 时，为实例分配专用 uid 的起始值"),
-    ("DEFAULT_CPU_MAX", "default_cpu_max", "str", "100000 100000",
-     "每实例默认 cpu.max（quota period，单位 us；50000 100000 = 半个核）"),
-    ("DEFAULT_MEM_MAX", "default_mem_max", "int", 1610612736,
+    ("DEFAULT_CPU_MAX", "default_cpu_max", "str", "200000 100000",
+     "每实例默认 cpu.max（quota period，单位 us；200000 100000 = 2 核）"),
+    ("DEFAULT_MEM_MAX", "default_mem_max", "int", 2147483648,
      "每实例默认 memory.max（字节，硬限，触顶 OOM）"),
-    ("DEFAULT_MEM_HIGH", "default_mem_high", "int", 1342177280,
-     "每实例默认 memory.high（字节，软限，先压制回收）"),
     ("DEFAULT_PIDS_MAX", "default_pids_max", "int", 512,
      "每实例默认 pids.max（进程/线程数上限）"),
+    ("INSTANCE_HEAP_MB", "instance_heap_mb", "int", 0,
+     "Node 旧生代上限（MB，--max-old-space-size），0=不固定、交给 Node 按 memory.high 推导（推荐）；重启实例后生效"),
     ("INSTANCE_RUN_UID", "instance_run_uid", "uid", 0,
      "实例在 jail 内以哪个 uid 运行：0=jail root（capability 全丢，apk 可用）；auto=每实例分配专用 uid"),
     ("INSTANCE_PERMISSION_MODE", "instance_permission_mode", "str", "danger-full-access",
@@ -1257,6 +1257,10 @@ def render_instance_conf(st: dict, name: str):
         # 崩溃探针（写进 conf 让运维一眼知道有没有开 ✓ 关：PROBE=0）
         f"PROBE=\"{0 if str(inst.get('probe', st['config'].get('probe', True))) in ('0', 'false', 'False') else 1}\"",
         f"PROBE_HEARTBEAT_S=\"{int(inst.get('probe_heartbeat_s', st['config'].get('probe_heartbeat_s', 120)) or 0)}\"",
+        # 显式堆上限：不写的话 Node 会按 cgroup 的 memory.high/max 推导一个很小的默认值
+        # （实测 memory.high=1.25G 时 heap_size_limit 只有 736MB，重活容易撞顶）
+        f"NODE_OPTIONS=\"--max-old-space-size={int(inst.get('heap_mb') or st['config'].get('instance_heap_mb') or 0)}\""
+        if int(inst.get('heap_mb') or st['config'].get('instance_heap_mb') or 0) > 0 else "NODE_OPTIONS=\"\"",
 
         "",
     ]
@@ -2094,6 +2098,8 @@ def sync_all(st: dict):
         for _pid in migrate_provider_declared():
             info(f"provider {_pid}: 记录可编辑的高级字段")
     with contextlib.suppress(Exception):
+        for _name in migrate_instance_default_limits(st):
+            info(f"instance {_name}: 抬到新默认限额（2 核 / 2G / 1.8G 软限）")
         for _pid in fill_provider_model_limits():
             info(f"provider {_pid}: 用官方目录补齐缺失的 contextWindow/maxTokens")
         for _pid in migrate_provider_limits():
@@ -6273,7 +6279,7 @@ def create_instance(st: dict, name: str, user: str, cpu, mem, pids, port,
         "name": name, "user": user, "port": iport, "uid": uid, "gid": uid,
         "cpu_max": (parse_cpu_max(cpu_cores) if cpu_cores else (cpu or st["config"]["default_cpu_max"])),
         "mem_max": (parse_mem_mb(mem_mb) if mem_mb else (mem or str(st["config"]["default_mem_max"]))),
-        "mem_high": str(st["config"]["default_mem_high"]),
+        "mem_high": str(derive_mem_high(parse_mem_mb(mem_mb) if mem_mb else int(str(st["config"]["default_mem_max"])))),
         "pids_max": (parse_pids_max(pids_num) if pids_num else (pids or str(st["config"]["default_pids_max"]))),
         "state": "stopped", "service": f"dsh-mu-{name}",
         "upstream": {"host": f"127.0.0.1:{iport}", "cookie": "", "minted_at": 0},
@@ -10025,21 +10031,81 @@ def fill_provider_model_limits() -> list[str]:
                 if not isinstance(pkg, dict) or not pkg.get("models"):
                     continue
                 touched = False
+                # 早期版本把缺失限额兜底成了 131072 / 32768 并**写进了包**，
+                # 所以"只补缺失字段"对老的包无效——这里把"正好等于兜底值、
+                # 且官方目录给了更大窗口"的情形也一并纠正。
+                fallback = (131072, DEFAULT_MAX_OUTPUT)
                 for m in pkg["models"]:
                     known = limits.get(str(m.get("id") or ""))
                     if not known:
                         continue
                     ctx, mx = known
-                    if not m.get("contextWindow"):
-                        m["contextWindow"] = ctx
+                    cur_ctx, cur_mx = m.get("contextWindow"), m.get("maxTokens")
+                    if not cur_ctx and not cur_mx:
+                        m["contextWindow"], m["maxTokens"] = ctx, mx
                         touched = True
-                    if not m.get("maxTokens"):
-                        m["maxTokens"] = mx
+                    elif (cur_ctx, cur_mx) == fallback and ctx > fallback[0]:
+                        m["contextWindow"], m["maxTokens"] = ctx, mx
                         touched = True
+                    else:
+                        if not cur_ctx:
+                            m["contextWindow"] = ctx
+                            touched = True
+                        if not cur_mx:
+                            m["maxTokens"] = mx
+                            touched = True
                 if touched:
                     atomic_write(path, json.dumps(pkg, indent=2, ensure_ascii=False) + "\n",
                                  mode=0o644)
                     changed.append(pkg.get("id") or entry)
+    return changed
+
+
+OLD_DEFAULT_LIMITS = {
+    "cpu_max": "100000 100000",     # 1 核
+    "mem_max": "1610612736",        # 1.5 GiB
+    "mem_high": "1342177280",       # 1.25 GiB
+}
+NEW_DEFAULT_LIMITS = {
+    "cpu_max": "200000 100000",     # 2 核
+    "mem_max": "2147483648",        # 2 GiB（软限由 derive_mem_high 推导）
+}
+
+
+def migrate_instance_default_limits(st: dict) -> list[str]:
+    """把"还停在旧默认值"的实例抬到新默认（2 核 / 2G / 1.8G 软限）。
+
+    只改**完全等于旧默认**的三个字段，自定义过的实例一律不动；
+    抬上去之后立即写入 cgroup（不需要重启）。同时清掉实例级 heap_mb：
+    堆上限统一由平台配置 instance_heap_mb 决定（默认 0 = 交给 Node 推导）。
+    """
+    changed: list[str] = []
+    for name, inst in sorted((st.get("instances") or {}).items()):
+        touched = False
+        # 旧默认（1 核 / 1.5G / 1.25G）→ 新默认（2 核 / 2G），软限随后统一重算
+        if (str(inst.get("cpu_max") or "") == OLD_DEFAULT_LIMITS["cpu_max"]
+                and str(inst.get("mem_max") or "") == OLD_DEFAULT_LIMITS["mem_max"]):
+            inst["cpu_max"] = NEW_DEFAULT_LIMITS["cpu_max"]
+            inst["mem_max"] = NEW_DEFAULT_LIMITS["mem_max"]
+            touched = True
+        # 软限永远由硬限推导
+        try:
+            hard = int(str(inst.get("mem_max") or "0"))
+            if hard > 0:
+                derived = str(derive_mem_high(hard))
+                if str(inst.get("mem_high") or "") != derived:
+                    inst["mem_high"] = derived
+                    touched = True
+        except (TypeError, ValueError):
+            pass
+        if inst.pop("heap_mb", None) is not None:
+            touched = True
+        if touched:
+            changed.append(name)
+            with contextlib.suppress(Exception):
+                apply_limits_live(dict(inst, name=name))
+    if changed:
+        save_state(st)
     return changed
 
 
@@ -12817,6 +12883,26 @@ def parse_cpu_max(value) -> str:
     return f"{int(cores * 100000)} 100000"
 
 
+MEM_HEADROOM_FLOOR = 200 * 1024 * 1024     # 至少留 200 MiB 给堆外内存
+MEM_HEADROOM_RATIO = 0.05                  # 或按硬限的 5%
+MEM_HEADROOM_CAP = 2 * 1024 * 1024 * 1024  # 但最多留 2 GiB（200G 的 10% 不合理）
+
+
+def derive_mem_high(mem_max: int) -> int:
+    """软限 = 硬限 - 预留；预留在 [200MiB, 2GiB] 之间按 5% 取。
+
+    2G  → 留 200M，软限 1.8G
+    8G  → 留 400M，软限 7.6G
+    200G→ 留 2G（触顶），软限 198G
+    """
+    if mem_max <= 0:
+        return 0
+    headroom = int(mem_max * MEM_HEADROOM_RATIO)
+    headroom = max(headroom, MEM_HEADROOM_FLOOR)
+    headroom = min(headroom, MEM_HEADROOM_CAP)
+    return max(1, mem_max - headroom)
+
+
 def parse_mem_max(value) -> str:
     """`2048` / `2G` / `512M` / `max` / raw bytes -> memory.max value."""
     if value is None:
@@ -12919,7 +13005,8 @@ def apply_limits_live(inst: dict) -> list[str]:
     applied = []
     if not os.path.isdir(path):
         return applied
-    for field, key in (("cpu.max", "cpu_max"), ("memory.max", "mem_max"), ("pids.max", "pids_max")):
+    for field, key in (("cpu.max", "cpu_max"), ("memory.max", "mem_max"),
+                       ("memory.high", "mem_high"), ("pids.max", "pids_max")):
         value = str(inst.get(key) or "").strip()
         if not value:
             continue
@@ -12945,7 +13032,7 @@ def validate_raw_limits(updates: dict) -> None:
         "pids_max": r"^(max|\d+)$",
     }
     for key, value in updates.items():
-        if value is None:
+        if value is None or key not in patterns:   # heap_mb 等非 cgroup 字段不在这里校验
             continue
         raw = str(value).strip()
         if not re.match(patterns[key], raw):
@@ -12979,6 +13066,17 @@ def cmd_instance_limits(args):
         if val is not None:
             inst[key] = str(val)
             changed = True
+    # 软限永远由硬限推导（不再暴露给用户，也不接受单独设置）：
+    # Node 的默认堆上限看 memory.high，所以硬限一变就必须重算。
+    try:
+        hard = int(str(inst.get("mem_max") or "0"))
+        if hard > 0:
+            derived = str(derive_mem_high(hard))
+            if str(inst.get("mem_high") or "") != derived:
+                inst["mem_high"] = derived
+                changed = True
+    except (TypeError, ValueError):
+        pass
     if not changed or args.show:
         payload = {k: inst.get(k) for k in ("cpu_max", "mem_max", "mem_high", "pids_max")}
         payload["human"] = human_limits(inst)
@@ -12991,6 +13089,8 @@ def cmd_instance_limits(args):
     applied = apply_limits_live(dict(inst, name=args.name))
     if applied:
         info(f"limits updated for {args.name} and applied immediately: {', '.join(applied)}")
+        if updates.get("heap_mb") is not None:
+            info(f"{args.name}: heap_mb 只改配置，需重启实例才生效（--heap-mb {updates['heap_mb']}）")
     else:
         info(f"limits updated for {args.name}; they apply on the next start "
              f"(instance is not running with a cgroup here)")
