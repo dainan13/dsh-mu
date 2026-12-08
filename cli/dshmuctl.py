@@ -2094,6 +2094,8 @@ def sync_all(st: dict):
         for _pid in migrate_provider_declared():
             info(f"provider {_pid}: 记录可编辑的高级字段")
     with contextlib.suppress(Exception):
+        for _pid in fill_provider_model_limits():
+            info(f"provider {_pid}: 用官方目录补齐缺失的 contextWindow/maxTokens")
         for _pid in migrate_provider_limits():
             info(f"provider {_pid}: 修正模型限额（maxTokens 不能再等于 contextWindow）")
     # 实例的「终端」依赖 dsh 运行时里的 node-pty 原生模块；缺了就在每次 sync 时补回 ✓
@@ -9968,6 +9970,71 @@ def migrate_provider_limits() -> list[str]:
                     ctx, mx = sane_limits(m.get("contextWindow"), m.get("maxTokens"))
                     if m.get("contextWindow") != ctx or m.get("maxTokens") != mx:
                         m["contextWindow"], m["maxTokens"] = ctx, mx
+                        touched = True
+                if touched:
+                    atomic_write(path, json.dumps(pkg, indent=2, ensure_ascii=False) + "\n",
+                                 mode=0o644)
+                    changed.append(pkg.get("id") or entry)
+    return changed
+
+
+def catalog_model_limits() -> dict:
+    """从打包的 provider-catalog 里取"官方模型限额"：{model_id: (contextWindow, maxTokens)}"""
+    limits = {}
+    for path in (PROVIDER_CATALOG_PLATFORM,):
+        with contextlib.suppress(OSError, ValueError):
+            doc = json.loads(read_text(path) or "{}")
+            stack = [doc]
+            while stack:
+                node = stack.pop()
+                if isinstance(node, dict):
+                    mid = node.get("id")
+                    ctx, mx = node.get("contextWindow"), node.get("maxTokens")
+                    if isinstance(mid, str) and isinstance(ctx, int) and isinstance(mx, int):
+                        # 同一模型在目录里可能出现多次（不同 provider/快照），
+                        # 取"窗口最大、其次输出最大"的那条，避免随机取决到小值
+                        prev = limits.get(mid)
+                        if prev is None or (ctx, mx) > prev:
+                            limits[mid] = (ctx, mx)
+                    stack.extend(node.values())
+                elif isinstance(node, list):
+                    stack.extend(node)
+    return limits
+
+
+def fill_provider_model_limits() -> list[str]:
+    """把 provider 包里**缺失**的 contextWindow/maxTokens 用官方目录补齐（幂等）
+
+    为什么：缺失时 sane_limits 会兜底成 131072/32768；对 1M 上下文的模型来说，
+    这会让 DSH 在"切换模型"时误判为超阈值、触发一次无法收敛的压缩，
+    最后报 MODEL_SWITCH_COMPACTION_FAILED（用户输入随之丢失）。
+    只在缺失时补，不覆盖管理员已有的显式设置。
+    """
+    limits = catalog_model_limits()
+    if not limits:
+        return []
+    changed = []
+    folder = provider_dir()
+    with contextlib.suppress(OSError):
+        for entry in sorted(os.listdir(folder)):
+            if not entry.endswith(".json"):
+                continue
+            path = f"{folder}/{entry}"
+            with contextlib.suppress(ValueError, OSError):
+                pkg = json.loads(read_text(path) or "{}")
+                if not isinstance(pkg, dict) or not pkg.get("models"):
+                    continue
+                touched = False
+                for m in pkg["models"]:
+                    known = limits.get(str(m.get("id") or ""))
+                    if not known:
+                        continue
+                    ctx, mx = known
+                    if not m.get("contextWindow"):
+                        m["contextWindow"] = ctx
+                        touched = True
+                    if not m.get("maxTokens"):
+                        m["maxTokens"] = mx
                         touched = True
                 if touched:
                     atomic_write(path, json.dumps(pkg, indent=2, ensure_ascii=False) + "\n",

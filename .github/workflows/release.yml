@@ -120,24 +120,16 @@ jobs:
             echo "::error::tag v$V already exists on origin - pick another version"; exit 1
           fi
 
-          # write the version into the repo, commit, tag that commit
+          # Write the version into the working tree only. The commit, the tag and the
+          # push happen **after** every check/build passes (see "Commit the version
+          # bump and tag" below): a failed lint/build must not leave the repository
+          # with a bumped version and a tag but no release assets.
           printf '%s\n' "$V" > VERSION
           if [ -f packaging/APKBUILD ]; then
             sed -i "s/^pkgver=.*/pkgver=$V/" packaging/APKBUILD
           fi
-          if ! git diff --quiet; then
-            git add VERSION
-            [ -f packaging/APKBUILD ] && git add packaging/APKBUILD
-            git commit -m "chore(release): v$V"
-            git push origin "HEAD:${GITHUB_REF_NAME}"
-            echo "::notice::committed and pushed VERSION=$V"
-          else
-            echo "::notice::VERSION already $V - nothing to commit"
-          fi
-          git tag "v$V"
-          git push origin "v$V"
           echo "version=$V" >> "$GITHUB_OUTPUT"
-          echo "::notice::building $V (tag created by this workflow)"
+          echo "::notice::prepared $V in the working tree (not committed yet)"
 
       - name: Documentation and UI consistency (node is preinstalled on the runner)
         run: |
@@ -255,6 +247,32 @@ jobs:
           > Verify the download against `SHA256SUMS` if you mirror the package.
           MD
           cat /tmp/body.md
+
+      - name: Commit the version bump and tag
+        # Runs only after lint + build + install checks passed, so a failed attempt
+        # leaves neither a bumped VERSION on main nor a dangling tag.
+        run: |
+          set -eu
+          V="${{ steps.v.outputs.version }}"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "::notice::tag push path - VERSION already matches $V"
+            exit 0
+          fi
+          if ! git diff --quiet; then
+            git add VERSION
+            [ -f packaging/APKBUILD ] && git add packaging/APKBUILD
+            git commit -m "chore(release): v$V"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+            echo "::notice::committed and pushed VERSION=$V"
+          else
+            echo "::notice::VERSION already $V - nothing to commit"
+          fi
+          if git rev-parse -q --verify "refs/tags/v$V" >/dev/null; then
+            echo "::notice::tag v$V already exists locally"
+          else
+            git tag "v$V"
+            git push origin "v$V"
+          fi
 
       - name: Publish the release
         uses: softprops/action-gh-release@v2

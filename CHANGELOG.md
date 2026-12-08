@@ -3,6 +3,16 @@
      不要写机器名/IP/客户信息/验证数字/日志路径。
      判断方法：这句话换成任何一台机器还成立吗？不成立就不写在这里。 -->
 
+## 1.9.360（模型上下文限额：修正 V4 系列并补齐缺失元数据）
+
+- `provider-packages/mu-deepseek.json`：DeepSeek V4-Pro / V4-Flash 显式声明
+  `contextWindow = 1000000`、`maxTokens = 384000`（与官方文档、内置目录一致）
+- 新增 `fill_provider_model_limits()`：同步时用内置 `provider-catalog/catalog.json`
+  给缺失限额的 provider 包补齐两个字段（幂等，不覆盖显式设置）
+- 修复"限额缺失被兜底成 131072"引发的切换误判：切到 1M 模型时被当作超阈值而触发压缩，
+  压缩无法收敛便报 `MODEL_SWITCH_COMPACTION_FAILED`
+- 文档：新增 `docs/36-模型上下文与切换压缩.md`（机理、用户绕法、上游问题描述）
+
 ## 1.9.355（GitHub 来源插件解包布局）
 
 - `install_package_direct` 解包时识别"单层顶层目录"布局：

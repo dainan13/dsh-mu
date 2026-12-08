@@ -16,6 +16,8 @@
       "api": "anthropic-messages",
       "base_url": "https://api.deepseek.com/anthropic",
       "name": "DeepSeek V4.1 Flash",
+      "contextWindow": 1000000,
+      "maxTokens": 384000,
       "reasoningEfforts": {
         "off": "none",
         "low": "low",
@@ -33,6 +35,8 @@
       "api": "anthropic-messages",
       "base_url": "https://api.deepseek.com/anthropic",
       "name": "DeepSeek V4 Pro",
+      "contextWindow": 1000000,
+      "maxTokens": 384000,
       "reasoningEfforts": {
         "off": "none",
         "low": "low",
