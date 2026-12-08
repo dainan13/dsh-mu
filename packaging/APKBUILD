@@ -14,7 +14,11 @@
 #
 # Maintainer: dsh-mu maintainers <maintainers@dsh-mu.invalid>
 pkgname=dsh-mu
+<<<<<<< HEAD
 pkgver=1.9.360
+=======
+pkgver=1.9.359
+>>>>>>> 8a8c2bd0e095608013a5d3777c91dba869245c13
 pkgrel=0
 pkgdesc="DeepSeek Harness multi-instance platform (gateway, jail runner, admin API)"
 url="https://github.com/deepseek-ai/dsh"
