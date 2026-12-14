@@ -8720,6 +8720,60 @@ def _locked_inodes() -> set[str]:
     return out
 
 
+ZSTD_FRAME_MAGIC = b"\x28\xb5\x2f\xfd"
+SESSION_ACTIVE_WINDOW_S = 6 * 3600   # 只扫最近 6 小时改过的会话文件
+SESSION_SCAN_MAX = 8                # 每台最多看 8 个，避免轮询时扫太多
+ACTIVITY_CACHE_TTL = 5.0
+_activity_cache: dict[str, tuple[float, dict]] = {}
+
+
+def _zstd_last_event(path: str, tail_bytes: int = 1 << 20) -> dict | None:
+    """读会话日志的最后一个事件（只读文件尾，不整文件解压）。
+
+    日志是"多帧 zstd 顺序拼接"，所以从尾部找帧头、解压到文件尾即可。
+    尾部 1MB 里帧头命中可能很多（压缩数据里也会出现魔数），
+    因此逐个从后往前试，能解出 JSON 且带 type 的才算数。
+    """
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return None
+    if size <= 0:
+        return None
+    start = max(0, size - tail_bytes)
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(start)
+            chunk = fh.read()
+    except OSError:
+        return None
+    offsets: list[int] = []
+    idx = chunk.rfind(ZSTD_FRAME_MAGIC)
+    while idx != -1 and len(offsets) < 6:
+        offsets.append(idx)
+        if idx == 0:
+            break
+        idx = chunk.rfind(ZSTD_FRAME_MAGIC, 0, idx + len(ZSTD_FRAME_MAGIC) - 1)
+    for off in offsets:
+        try:
+            proc = subprocess.run(["zstd", "-dc"], input=chunk[off:],
+                                  capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if proc.returncode != 0 or not proc.stdout:
+            continue
+        lines = [ln for ln in proc.stdout.decode("utf-8", "replace").split("\n") if ln.strip()]
+        if not lines:
+            continue
+        try:
+            event = json.loads(lines[-1])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("type"):
+            return event
+    return None
+
+
 def instance_activity(name: str) -> dict:
     """Is anybody using this instance right now, and when was it last used?
 
@@ -8732,9 +8786,14 @@ def instance_activity(name: str) -> dict:
     keeps idle upstream connections around, so the count is non-zero even when nobody is
     there (measured: 1 connection, no user).
     """
+    now0 = time.time()
+    cached = _activity_cache.get(name)
+    if cached is not None and now0 - cached[0] < ACTIVITY_CACHE_TTL:
+        return cached[1]
     base = f"{instance_home(name)}/.dsh/sessions"
     newest = 0.0
     locks: list[str] = []
+    recent: list[tuple[float, str, str]] = []      # (mtime, path, session id)
     try:
         for workspace in os.listdir(base):
             ws_dir = os.path.join(base, workspace)
@@ -8745,18 +8804,36 @@ def instance_activity(name: str) -> dict:
                 if not os.path.isdir(sess_dir):
                     continue
                 for fname in os.listdir(sess_dir):
+                    if not fname.startswith("session.v4."):
+                        continue
                     path = os.path.join(sess_dir, fname)
                     try:
                         mtime = os.path.getmtime(path)
                     except OSError:
                         continue
-                    if mtime > newest and fname.startswith("session.v4."):
+                    if mtime > newest:
                         newest = mtime
+                    if now0 - mtime <= SESSION_ACTIVE_WINDOW_S:
+                        recent.append((mtime, path, session))
                 lock = os.path.join(sess_dir, "session.lock")
                 if os.path.exists(lock):
                     locks.append(lock)
     except OSError:
         pass
+    recent.sort(reverse=True)
+    running: list[dict] = []
+    last_type = ""
+    last_at = 0
+    for mtime, path, session in recent[:SESSION_SCAN_MAX]:
+        event = _zstd_last_event(path)
+        if not event:
+            continue
+        etype = str(event.get("type") or "")
+        etime = int(event.get("time") or int(mtime * 1000))
+        if not last_type:
+            last_type, last_at = etype, etime
+        if etype and etype != "turn/end":
+            running.append({"session": session, "last_type": etype, "at": etime})
     held = False
     if locks:
         locked = _locked_inodes()
@@ -8773,8 +8850,15 @@ def instance_activity(name: str) -> dict:
         state = "recent"
     else:
         state = "idle"
-    return {"state": state, "age_s": age, "last": int(newest) if newest else None,
-            "session_open": held}
+    result = {"state": state, "age_s": age, "last": int(newest) if newest else None,
+              "session_open": held,
+              # 与"在线"分开的第二类信号：会话正在执行（最后事件不是 turn/end）
+              "turns_running": len(running),
+              "sessions_running": running[:3],
+              "last_event_type": last_type,
+              "last_event_at": last_at or None}
+    _activity_cache[name] = (now0, result)
+    return result
 
 
 def human_age(seconds: int | None) -> str:
@@ -10506,8 +10590,13 @@ def cmd_upgrade(args):
         for name in sorted(st["instances"]):
             act = instance_activity(name)
             if act["state"] in ("active", "recent"):
+                extra = []
+                if act.get("turns_running"):
+                    extra.append(f"{act['turns_running']} 个会话中")
+                if act.get("session_open"):
+                    extra.append("在线")
                 busy.append(f"{name}（{human_age(act['age_s'])}"
-                            f"{'，会话开着' if act['session_open'] else ''}）")
+                            f"{'，' + '、'.join(extra) if extra else ''}）")
         if busy:
             die("这些实例正在使用：" + "、".join(busy) + "\n"
                 "确认要中断就先停用它们，或用 --safe 之外的方式（默认不检查）")
@@ -10574,18 +10663,19 @@ def parse_runtime_id(rid: str) -> dict:
     raw = str(rid or "").strip()
     if not raw:
         return {}
-    rev = 0
-    m = RUNTIME_REV_RE.search(raw)
-    if m:
-        rev = int(m.group("rev"))
-        raw = raw[:m.start()]
-    # 内容指纹后缀：0.2.2-rc.1-570ca1 / 0.2.2-rc.1-vscode-570ca1
-    # 只认 [0-9a-f]{6} 且**至少含一个数字**（variant 都是纯字母，不会误判 ✓）
+    # 顺序很重要：指纹在最后，rev 在指纹之前（<dsh>[-<variant>][-r<rev>]-<fp>）。
+    # 旧实现先剥 -rN，对带指纹的 id 永远剥不到，随后把 r1 当成 variant、
+    # 解析失败 → 调用方回退到"整串当 dsh"，拼出 ...-plain-fa34c5 这种重复 id ✗
     fingerprint = ""
     m_fp = re.search(r"-([0-9a-f]{6,12})$", raw)
     if m_fp and re.search(r"[0-9]", m_fp.group(1)):
         fingerprint = m_fp.group(1)
         raw = raw[:m_fp.start()]
+    rev = 0
+    m = RUNTIME_REV_RE.search(raw)
+    if m:
+        rev = int(m.group("rev"))
+        raw = raw[:m.start()]
     variant = "plain"
     parts = raw.rsplit("-", 1)
     if len(parts) == 2 and re.fullmatch(r"[a-z][a-z0-9]*", parts[1]) \

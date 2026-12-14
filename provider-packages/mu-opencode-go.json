@@ -131,20 +131,6 @@
       ]
     },
     {
-      "id": "hy3",
-      "name": "Hy3",
-      "input_modalities": [
-        "text"
-      ]
-    },
-    {
-      "id": "hy4-preview",
-      "name": "Hy4 preview",
-      "input_modalities": [
-        "text"
-      ]
-    },
-    {
       "id": "space-bunny",
       "name": "Space Bunny",
       "input_modalities": [

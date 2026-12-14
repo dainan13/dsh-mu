@@ -12,11 +12,11 @@
   if (window.__muShellLoaded) return;
   window.__muShellLoaded = true;
 
-  const api = (path) => fetch(path, { credentials: 'same-origin' })
+  const api = (path, options) => fetch(path, Object.assign({ credentials: 'same-origin' }, options || {}))
     .then((r) => (r.ok ? r.json() : Promise.reject(new Error(r.statusText))));
 
   const state = { user: '', instance: '', port: '', running: false, loaded: false,
-                  cpu_pct: null, mem_pct: null, up: '' };
+                  cpu_pct: null, mem_pct: null, up: '', debug: { mode: 'off' } };
 
   /* ── 样式（只用宿主令牌） ─────────────────────────────────────────── */
   /* 设计稿原文（uidesign/cockpit/dsh-native.html 里的 CSS），只保留卡片/折叠态/F2 需要的部分。
@@ -141,6 +141,17 @@
           <div class="logbox" id="logbox"></div>
           <div class="b" style="border-top:1px solid var(--dsw-alias-border-l1,#eff1f3)"><span style="font-size:11px;color:#8b939d">只保留最近 50 行；完整日志在「管理台 → 实例日志」。</span></div>
         </div>
+        <div class="sec"><div class="h">调试 · 故障注入</div>
+          <div class="b" style="display:block">
+            <div id="f2debug" style="font-size:12px;margin-bottom:6px">状态：关闭</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn" id="dbgOnce" style="padding:3px 8px;font-size:11.5px">下一次发送失败</button>
+              <button class="btn" id="dbgOn" style="padding:3px 8px;font-size:11.5px">持续失败</button>
+              <button class="btn" id="dbgOff" style="padding:3px 8px;font-size:11.5px">关闭</button>
+            </div>
+            <div style="font-size:11px;color:#8b939d;margin-top:6px">用于测试草稿保留：开启后下一次发送会在写入会话前失败，不会真的发给模型。</div>
+          </div>
+        </div>
         <div class="acts">
           <button class="btn primary act" id="f2restart">重启实例</button>
           <button class="btn act" id="f2logout" style="color:#c0392b;border-color:rgba(192,57,43,.45)">退出登录</button>
@@ -157,6 +168,16 @@
 
   osh.addEventListener('click', async (e) => {
     if (e.target.id === 'logRefresh') { e.preventDefault(); await refresh(); }
+    if (e.target.id === 'dbgOnce' || e.target.id === 'dbgOn' || e.target.id === 'dbgOff') {
+      e.preventDefault();
+      const mode = e.target.id === 'dbgOnce' ? 'once'
+                 : (e.target.id === 'dbgOn' ? 'on' : 'off');
+      try {
+        await api('/me', { method: 'POST', headers: { 'content-type': 'application/json' },
+                           body: JSON.stringify({ action: 'debug-fail', mode }) });
+      } catch (err) { /* 下面刷新会把状态显示出来 */ }
+      await refresh();
+    }
     if (e.target.id === 'logCopy') {
       e.preventDefault();
       const text = (Array.isArray(state.logs) ? state.logs : []).join('\n');
@@ -274,6 +295,15 @@
     const mb = (v) => (v == null ? null : Math.round(v / (1024 * 1024)));
     q('#f2mem').innerHTML = (state.mem_used == null ? '—' : mb(state.mem_used))
       + (state.mem_max ? `<span style="${cap}"> / ${mb(state.mem_max)} MB</span>` : '');
+    const dbg = state.debug || { mode: 'off' };
+    const dbgEl = q('#f2debug');
+    if (dbgEl) {
+      const left = dbg.expires_at ? Math.max(0, Math.round(dbg.expires_at - Date.now() / 1000)) : 0;
+      dbgEl.textContent = dbg.mode === 'once'
+        ? `状态：下一次发送会失败（${Math.round(left / 60)} 分钟后自动过期）`
+        : (dbg.mode === 'on' ? `状态：持续失败（${Math.round(left / 60)} 分钟后自动过期）` : '状态：关闭');
+      dbgEl.style.color = dbg.mode === 'off' ? '#8b939d' : '#b45309';
+    }
     q('#f2pids').innerHTML = (state.pids == null ? '—' : state.pids)
       + (state.pids_max ? `<span style="${cap}"> / ${state.pids_max}</span>` : '');
   }
@@ -369,6 +399,7 @@
         return;
       }
       state.running = inst.state === 'running' || inst.live === true;
+      state.debug = inst.debug_fail || { mode: 'off' };
       state.port = inst.port != null ? String(inst.port) : '';
       const res = inst.resources || {};
       state.logs = Array.isArray(me.logs) ? me.logs : [];

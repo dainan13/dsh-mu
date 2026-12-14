@@ -438,6 +438,45 @@ def mu_exc_message(exc: BaseException) -> str:
     return str(getattr(exc, "message", "") or exc)
 
 
+DEBUG_FAIL_FLAG = ".debug-fail-request"
+DEBUG_FAIL_TTL = 600          # 布防 10 分钟自动过期，防止忘了关
+
+
+def debug_fail_path(name: str) -> str:
+    return f"{mu.instance_home(name)}/.dsh/{DEBUG_FAIL_FLAG}"
+
+
+def debug_fail_state(name: str) -> dict:
+    """Read the debug fault-injection flag; expired flags read as off."""
+    try:
+        with open(debug_fail_path(name), encoding="utf-8") as fh:
+            meta = json.load(fh)
+    except (OSError, ValueError):
+        return {"mode": "off"}
+    mode = str(meta.get("mode") or "off")
+    expires = int(meta.get("expires_at") or 0)
+    if mode not in ("once", "on") or (expires and time.time() > expires):
+        return {"mode": "off"}
+    return {"mode": mode, "expires_at": expires, "at": int(meta.get("at") or 0)}
+
+
+def set_debug_fail(name: str, mode: str) -> dict:
+    """Arm or clear the fault injection for one instance (writes a flag file)."""
+    path = debug_fail_path(name)
+    if mode == "off":
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        return {"mode": "off"}
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    now = int(time.time())
+    meta = {"mode": mode, "at": now, "expires_at": now + DEBUG_FAIL_TTL}
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(meta, fh)
+    os.replace(tmp, path)
+    return {"mode": mode, "expires_at": meta["expires_at"], "at": now}
+
+
 def instance_view(st: dict, name: str) -> dict:
     inst = st["instances"][name]
     port = int(inst.get("port", 0))
@@ -454,6 +493,7 @@ def instance_view(st: dict, name: str) -> dict:
     except Exception:  # noqa: BLE001 - metrics must never break the instance list
         resources = {}
     owner = str(inst.get("user") or "")
+    activity = mu.instance_activity(name)
     return {
         "name": name,
         # no account (or a stale one): nobody can log in -- surfaced so the UI can badge it
@@ -466,8 +506,10 @@ def instance_view(st: dict, name: str) -> dict:
                   if (mu.read_instance_state(name) or {}).get("pid")
                   and mu.port_in_use(port) else "stopped"),
         "live": mu.port_in_use(port),
-        "activity": mu.instance_activity(name),
-        "activity_age": mu.human_age(mu.instance_activity(name)["age_s"]),
+        "activity": activity,
+        "activity_age": mu.human_age(activity["age_s"]),
+        # 调试故障注入（测试草稿守卫用）：off / once / on
+        "debug_fail": debug_fail_state(name),
         "runtime": str(inst.get("runtime") or ""),
         # 「重启后会用哪个」以实例 conf 为准 ✓（不是把默认现算一遍 ✗ —— 那会造成"看起来被切了"）
         "runtime_next": mu.instance_conf_runtime(name) or mu.resolve_instance_runtime(name),
@@ -754,6 +796,7 @@ ROUTES: list[tuple[str, re.Pattern, str]] = [
     ("DELETE", re.compile(r"^/api/packages/([\w.-]+)$"), "package_delete"),
     ("GET", re.compile(r"^/api/plugins$"), "plugin_list"),
     ("POST", re.compile(r"^/api/me/instance/restart$"), "me_restart"),
+    ("POST", re.compile(r"^/api/me/debug-fail$"), "me_debug_fail"),
     ("GET", re.compile(r"^/api/private-models$"), "private_models"),
     ("GET", re.compile(r"^/api/rail$"), "rail"),
     ("GET", re.compile(r"^/api/me/plans$"), "me_plans_get"),
@@ -1524,6 +1567,26 @@ class Handler(BaseHTTPRequestHandler):
                              "supported": mu.provider_protocol_support(pkg.get("models") or [])[0],
                              "protocols": mu.provider_protocol_support(pkg.get("models") or [])[1],
                                      "base_url": pkg.get("base_url")}}
+        if name == "me_debug_fail":
+            actor_user = str(self.headers.get("X-DSH-MU-User") or "").strip()
+            if not actor_user:
+                return 401, {"error": "no acting user"}
+            st = mu.load_state()
+            user = (st.get("users") or {}).get(actor_user)
+            if not user:
+                return 403, {"error": "not a platform account", "user": actor_user}
+            inst = str(user.get("instance") or "")
+            if not inst or inst not in (st.get("instances") or {}):
+                return 400, {"error": "no instance"}
+            mode = str(body.get("mode") or "").strip()
+            if mode not in ("once", "on", "off"):
+                return 400, {"error": "mode must be once|on|off"}
+            state = set_debug_fail(inst, mode)
+            audit(actor_user, "me.debug-fail", inst, {"mode": mode}, "")
+            return 200, {"instance": inst, "debug_fail": state,
+                         "detail": ("下一次发送会在落盘前失败（测试草稿守卫）"
+                                    if mode == "once" else
+                                    ("持续失败，直到关闭" if mode == "on" else "已关闭"))}
         if name == "me_restart":
             actor_user = str(actor or "").strip()
             if not actor_user:

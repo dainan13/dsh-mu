@@ -84,6 +84,8 @@ local function instance_payload()
 		user = inst.user or name,
 		resources = resources,
 		started_at = started_at,
+		-- 调试故障注入（测试草稿守卫）：off / once / on
+		debug_fail = (full and type(full.instance) == "table" and full.instance.debug_fail) or { mode = "off" },
 	}
 end
 
@@ -191,6 +193,15 @@ if action == "restart" then
 	mu.forget_upstream("127.0.0.1", tonumber((mu.instance(inst_name) or {}).port) or 0)
 	return json(202, { accepted = true, instance = inst_name,
 	                   state = result.state, detail = "restarting" })
+end
+
+if action == "debug-fail" then
+	local result, err, status = mu.internal_post("/me/debug-fail", name,
+		{ mode = tostring(payload.mode or "") })
+	if not result then
+		return json(status or 502, { error = err or "debug-fail request failed" })
+	end
+	return json(200, result)
 end
 
 if action == "plan-add" or action == "plan-rename" or action == "plan-delete"

@@ -219,14 +219,7 @@ html.wiring .side-stack .flags { visibility: hidden; }
           </div>
         </div>
 
-        <div class="notice warn" style="margin-bottom:16px">
-          <svg class="i"><use href="#i-alert"/></svg>
-          <div class="body">
-            <b>1 个实例正在使用</b>
-            <span>dainan 会话开着（3 小时前有活动）。重启或升级前先确认，避免打断正在对话的人 —— 会话与历史不会丢，但页面会短暂断开。</span>
-          </div>
-          <div class="actions"><button class="btn sm secondary" onclick="go('instances')">查看实例</button></div>
-        </div>
+        <div id="ovNotice" style="margin-bottom:16px;display:none"></div>
 
         <div class="kpis" style="margin-bottom:16px">
           <div class="kpi">
@@ -245,9 +238,9 @@ html.wiring .side-stack .flags { visibility: hidden; }
             <div class="f"><span class="dot ok"></span>openrc running 8 · closed 0</div>
           </div>
           <div class="kpi tone-warn flagged">
-            <div class="k"><svg class="i"><use href="#i-spark"/></svg>正在使用</div>
-            <div class="v">1</div>
-            <div class="f">dainan · 3 小时前有活动</div>
+            <div class="k"><svg class="i"><use href="#i-spark"/></svg>在线</div>
+            <div class="v">0</div>
+            <div class="f">—</div>
           </div>
           <div class="kpi">
             <div class="k"><svg class="i"><use href="#i-database"/></svg>磁盘可用</div>
@@ -272,7 +265,8 @@ html.wiring .side-stack .flags { visibility: hidden; }
                     <th class="num">端口</th>
                     <th class="col-state">状态<span class="th-sub">openrc</span></th>
                     <th>实时<span class="th-sub">tcp connect</span></th>
-                    <th>正在使用</th>
+                    <th>在线</th>
+                    <th>会话中</th>
                     <th>最近活动</th>
                     <th class="num">操作</th>
                   </tr>
@@ -591,7 +585,7 @@ html.wiring .side-stack .flags { visibility: hidden; }
               </tr></thead>
               <tbody id="instBody">
                 <tr data-inst="dainan">
-                  <td><div class="cell-main"><span class="strong">dainan</span><span class="badge warn sm">正在使用</span></div></td>
+                  <td><div class="cell-main"><span class="strong">dainan</span><span class="badge ok sm">在线</span></div></td>
                   <td class="muted user-col">dainan</td><td class="num mono">3100</td>
                   <td class="col-state"><span class="badge mono ok">running</span></td>
                   <td><div class="live-cell"><span class="dot ok live"></span><span class="badge mono ok sm">listening</span><span class="live-port"><b>3100</b> · 3ms</span></div></td>
@@ -3902,24 +3896,39 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !modalBu
     const [ov, ins] = await Promise.all([api('overview'), api('instances')]);
     const rows = (ins.instances || []);
     const liveN = rows.filter(r => r.live).length;
-    const inUse = rows.filter(r => (r.activity || {}).session_open);
+    const online = rows.filter(r => (r.activity || {}).session_open);
+    const working = rows.filter(r => Number((r.activity || {}).turns_running || 0) > 0);
     const c = ov.counts || {};
     setKpi(0, String(c.users ?? 0),
       `管理员 ${c.admins ?? 0} · 实例 ${c.instances ?? 0}`);
     setKpi(1, String(c.instances ?? 0), '端口段 3100–3999');
     setKpi(2, `${liveN}<span class="unit">/ ${rows.length}</span>`,
       `<span class="dot ok"></span>openrc running ${c.running ?? 0} · closed ${rows.length - liveN}`);
-    setKpi(3, String(inUse.length),
-      inUse.length ? esc(inUse.map(r => r.name).join(' · ')) : '当前没有会话在跑');
+    const workingN = working.reduce((n, r) => n + Number((r.activity || {}).turns_running || 0), 0);
+    setKpi(3, String(online.length),
+      online.length ? esc(online.map(r => r.name).join(' · ')) : '当前没有在线会话');
+    const notice = document.getElementById('ovNotice');
+    if (notice) {
+      if (working.length) {
+        notice.style.display = '';
+        notice.className = 'notice warn';
+        notice.innerHTML = `<svg class="i"><use href="#i-alert"/></svg>
+          <div class="body"><b>${working.length} 个实例会话中（共 ${workingN} 个会话在跑）</b>
+          <span>${esc(working.map(r => r.name).join(' · '))}。重启或升级前先确认，避免打断正在对话的人 —— 会话与历史不会丢，但页面会短暂断开。</span></div>
+          <div class="actions"><button class="btn sm secondary" onclick="go('instances')">查看实例</button></div>`;
+      } else {
+        notice.style.display = 'none';
+        notice.innerHTML = '';
+      }
+    }
     const d = ov.disk || {};
     setKpi(4, `${(Number(d.free_mb || 0) / 1024).toFixed(1)}<span class="unit">GB</span>`,
       `模板 ${d.template_mb ?? 0} MB · 日志 ${d.logs_mb ?? 0} MB`);
 
     const sub = document.getElementById('ovSub');
     if (sub) {
-      const busyN = inUse.length;
-      sub.innerHTML = `${rows.length} 个实例、${liveN} 个端口实测在听、${busyN} 个正在使用。`
-        + '状态列读的是 openrc 服务单元，实时列是每行一次 TCP connect —— 两者会矛盾，所以永远分列显示。';
+      sub.innerHTML = `${rows.length} 个实例、${liveN} 个端口实测在听、${online.length} 个在线、${working.length} 个会话中。`
+        + '“在线”= 有人开着页面；“会话中”= 有会话正在执行（最后事件不是 turn/end）。两者分开看。';
     }
 
     const rail = document.querySelectorAll('.rail-env .kv .v');    const body = $('#fleetBody');
@@ -3927,20 +3936,27 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !modalBu
     body.innerHTML = rows.map(r => {
       const act = r.activity || {};
       const busy = !!act.session_open;
+      const running = Number(act.turns_running || 0);
+      const runningTip = running
+        ? (act.sessions_running || []).map(s => `${s.session} · ${s.last_type}`).join('\n')
+        : '';
       return `<tr>
         <td><div class="cell-main">${dot(r.live)}<span class="strong">${esc(r.name)}</span></div></td>
         <td class="num mono">${esc(r.port)}</td>
         <td class="col-state">${badge(r.state === 'running' ? 'mono ok' : (r.live ? 'mono warn' : 'mono'), r.state)}${(r.live && r.state !== 'running') ? '<span class="badge warn sm" title="openrc 记录的 state 与端口实测不一致：进程在跑，但 service 没认领（重启一次即可对齐）">仍在监听</span>' : ''}</td>
         <td><div class="live-cell">${dot(r.live)}${badge(r.live ? 'mono ok sm' : 'mono sm', r.live ? 'listening' : 'closed')}</div></td>
         <td>${busy
-          ? `<span class="badge warn"><svg class="i"><use href="#i-spark"/></svg>会话开着</span>`
-          : `<span class="badge outline"><span class="dot"></span>空闲</span>`}</td>
+          ? `<span class="badge ok"><svg class="i"><use href="#i-spark"/></svg>在线</span>`
+          : `<span class="badge outline"><span class="dot"></span>离线</span>`}</td>
+        <td>${running
+          ? `<span class="badge warn" title="${esc(runningTip)}">${running} 个会话中</span>`
+          : `<span class="badge outline">空闲</span>`}</td>
         <td class="muted nowrap">${esc(r.activity_age || '-')}</td>
         <td class="num"><div class="row-actions">
-          <button class="btn icon ghost" title="重启（会先确认）" onclick="confirmRestart('${esc(r.name)}',${busy})"><svg class="i i-sm"><use href="#i-restart"/></svg></button>
+          <button class="btn icon ghost" title="重启（会先确认）" onclick="confirmRestart('${esc(r.name)}','${running ? 'working' : (busy ? 'online' : '')}')"><svg class="i i-sm"><use href="#i-restart"/></svg></button>
           <button class="btn icon ghost" title="查看日志" onclick="go('logs')"><svg class="i i-sm"><use href="#i-terminal"/></svg></button>
         </div></td></tr>`;
-    }).join('') || '<tr><td colspan="7" class="muted">还没有实例。</td></tr>';
+    }).join('') || '<tr><td colspan="8" class="muted">还没有实例。</td></tr>';
   }
 
   async function wirePrivate() {
@@ -4078,20 +4094,26 @@ function wireDoctorBadge(summary) {
   }
 
   // 覆盖确认稿里的同名函数：弹窗照旧，但真的发请求
-  window.confirmRestart = function (name, inUse) {
+  window.confirmRestart = function (name, mode) {
+    // mode: 'working' = 有会话正在执行；'online' = 有人开着页面；'' = 都无
+    const working = mode === 'working';
+    const online = working || mode === 'online';
+    const warned = working
+      ? `<div class="notice warn"><svg class="i"><use href="#i-alert"/></svg>
+           <div class="body"><b>${esc(name)} 用户正在会话中</b><span>现在重启会打断正在执行的这一轮（页面断开约 5–20 秒，正在跑的工具调用可能失败一次）。</span></div></div>`
+      : (online
+        ? `<div class="notice warn"><svg class="i"><use href="#i-alert"/></svg>
+             <div class="body"><b>${esc(name)} 有用户在线</b><span>当前没有会话在执行；重启会让页面短暂断开（约 5–20 秒）。</span></div></div>`
+        : '');
     confirmModal({
       title: '重启 ' + name + '？',
-      sub: inUse ? '这一步会让正在对话的人断开' : '服务单元会被 stop 再 start',
-      body: inUse
-        ? `<div class="notice warn"><svg class="i"><use href="#i-alert"/></svg>
-             <div class="body"><b>${esc(name)} 正在使用</b><span>现在重启会让该用户短暂断开（约 5–20 秒）。</span></div></div>
-           <ul class="confirm-list">
+      sub: working ? '有会话正在执行' : (online ? '有用户在线，但没有会话在执行' : '服务单元会被 stop 再 start'),
+      body: warned + `<ul class="confirm-list">
              <li><svg class="i i-sm no"><use href="#i-x"/></svg><span>页面会断开，正在跑的工具调用可能失败一次</span></li>
              <li><svg class="i i-sm yes"><use href="#i-check"/></svg><span>会话、历史、文件都不会丢</span></li>
-           </ul>`
-        : `<p style="margin:0;font-size:12px;line-height:18px;color:var(--ink-2)">重启 ${esc(name)} 的服务单元。会话与历史不会丢。</p>`,
-      okText: inUse ? '确认重启' : '重启',
-      okClass: inUse ? 'danger-solid' : 'primary',
+           </ul>`,
+      okText: online ? '确认重启' : '重启',
+      okClass: online ? 'danger-solid' : 'primary',
       onOk: () => doInstanceAction(name, 'restart', name + ' 重启中', '端口预计 5–20 秒后回来'),
     });
   };
@@ -4503,10 +4525,15 @@ function wireDoctorBadge(summary) {
     }
     window.__muInstances = rows;
     body.innerHTML = rows.map(r => {
-      const busy = !!((r.activity || {}).session_open);
+      const act = r.activity || {};
+      const busy = !!act.session_open;
+      const running = Number(act.turns_running || 0);
+      const runningTip = running
+        ? (act.sessions_running || []).map(s => `${s.session} · ${s.last_type}`).join('\n')
+        : '';
       const live = !!r.live;
       return `<tr data-inst="${esc(r.name)}">
-        <td><div class="cell-main"><span class="strong">${esc(r.name)}</span>${r.orphan ? '<span class="badge err sm">未绑定用户</span>' : ''}${busy ? '<span class="badge warn sm">正在使用</span>' : ''}${failureBadge(r)}</div>
+        <td><div class="cell-main"><span class="strong">${esc(r.name)}</span>${r.orphan ? '<span class="badge err sm">未绑定用户</span>' : ''}${busy ? '<span class="badge ok sm">在线</span>' : ''}${running ? `<span class="badge warn sm" title="${esc(runningTip)}">${running} 个会话中</span>` : ''}${failureBadge(r)}</div>
             <div class="cell-stack"><span class="s">${esc(r.user)}</span>${restartNote(r)}</div></td>
         <td class="rt-col"><span class="row" style="gap:6px;align-items:center;flex-wrap:nowrap">
             <span class="mono" style="font-size:12px" title="实际在跑的运行时（来自运行中的进程/conf 解析）">${esc(r.runtime_running || r.runtime_next || '—')}</span>
@@ -4529,7 +4556,7 @@ function wireDoctorBadge(summary) {
           ${r.state === 'running'
             ? `<button class="btn icon ghost" title="停止实例" onclick="confirmStopInstance('${esc(r.name)}')"><svg class="i i-sm"><use href="#i-stop"/></svg></button>`
             : `<button class="btn icon ghost" title="启动实例" onclick="startInstance('${esc(r.name)}')"><svg class="i i-sm"><use href="#i-play"/></svg></button>`}
-          <button class="btn icon ghost" title="重启（会先确认）" onclick="confirmRestart('${esc(r.name)}',${busy})"><svg class="i i-sm"><use href="#i-restart"/></svg></button>
+          <button class="btn icon ghost" title="重启（会先确认）" onclick="confirmRestart('${esc(r.name)}','${running ? 'working' : (busy ? 'online' : '')}')"><svg class="i i-sm"><use href="#i-restart"/></svg></button>
           <button class="btn icon ghost" title="${r.orphan ? '绑定用户' : '改绑用户'}" onclick="openBindUser('${esc(r.name)}','${esc(r.user || '')}')"><svg class="i i-sm"><use href="#i-users"/></svg></button>
           <button class="btn icon ghost" title="修改配额（CPU/内存/进程/出网，立即生效）" onclick="openInstanceQuotas('${esc(r.name)}')"><svg class="i i-sm"><use href="#i-sliders"/></svg></button>
           <button class="btn icon ghost" title="修改配置（端口/运行时，需重启）" onclick="openInstanceCfg('${esc(r.name)}')"><svg class="i i-sm"><use href="#i-cog"/></svg></button>
