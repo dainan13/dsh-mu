@@ -1436,7 +1436,8 @@ class Handler(BaseHTTPRequestHandler):
         if name == "package_list":
             rows = []
             for pid, pkg in sorted(mu.list_provider_packages().items()):
-                supported, protocols = mu.provider_protocol_support(pkg.get("models") or [])
+                supported, protocols = mu.provider_protocol_support(
+                    pkg.get("models") or [], pid)
                 rows.append({"id": pid, "label": pkg.get("label") or pid,
                              "origin": pkg.get("origin") or "custom",
                              "disabled": bool(pkg.get("disabled")),
@@ -1557,7 +1558,8 @@ class Handler(BaseHTTPRequestHandler):
                 return 404, {"error": "no such package", "id": groups[0]}
             except ValueError as exc:
                 return 400, {"error": str(exc), "id": groups[0]}
-            supported, protocols = mu.provider_protocol_support(pkg.get("models") or [])
+            supported, protocols = mu.provider_protocol_support(
+                pkg.get("models") or [], pkg.get("id") or "")
             return 200, {"package": {"id": pkg["id"], "disabled": bool(pkg.get("disabled")),
                                      "optional_params": msorted(mu.provider_missing_params(pkg)),
                                      "declared_params": msorted(set(

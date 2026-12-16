@@ -412,12 +412,30 @@ if auth == "" or key == "" then
 	-- drop the header, and that service rejects any bogus Authorization with 401.
 	ngx.var.relay_auth = ""
 	ngx.var.relay_xkey = ""
+	ngx.var.relay_apikey = ""
+	ngx.var.relay_xgoogkey = ""
 elseif auth == "x-api-key" then
 	ngx.var.relay_auth = ""
 	ngx.var.relay_xkey = key
+	ngx.var.relay_apikey = ""
+	ngx.var.relay_xgoogkey = ""
+elseif auth == "api-key" then
+	-- Azure OpenAI SDK sends `api-key`; replace its placeholder with the plan key.
+	ngx.var.relay_auth = ""
+	ngx.var.relay_xkey = ""
+	ngx.var.relay_apikey = key
+	ngx.var.relay_xgoogkey = ""
+elseif auth == "x-goog-api-key" then
+	-- Google / Vertex SDKs send `x-goog-api-key`; replace its placeholder.
+	ngx.var.relay_auth = ""
+	ngx.var.relay_xkey = ""
+	ngx.var.relay_apikey = ""
+	ngx.var.relay_xgoogkey = key
 else
 	ngx.var.relay_auth = "Bearer " .. key
 	ngx.var.relay_xkey = ""
+	ngx.var.relay_apikey = ""
+	ngx.var.relay_xgoogkey = ""
 end
 ngx.var.relay_plan = tostring(target.plan or "")
 ngx.var.relay_instance = tostring(entry.instance or "")

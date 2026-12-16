@@ -3,6 +3,28 @@
      不要写机器名/IP/客户信息/验证数字/日志路径。
      判断方法：这句话换成任何一台机器还成立吗？不成立就不写在这里。 -->
 
+## 1.9.375（L1：catalog route 覆盖 Bedrock/Vertex/Azure/Mistral/Radius；L2：Cloudflare account_id 自动推导）
+
+- L1（catalog-route）：plan 渲染新增 catalog route —— `amazon-bedrock`、`azure`
+  （含旧 id `azure-openai-responses` 的映射）、`google-vertex`、`mistral`、`radius`
+  复用 DSH 自带 catalog provider 适配器：patch 里不写 route `api`，模型也不写
+  `api`/`baseURL`；凭据仍是平台单 key（实例里只有占位符），经 relay 按原生 SDK
+  请求头注入：`api-key`（Azure）、`x-goog-api-key`（Vertex/Google）、`bearer`
+  （Bedrock bearer token / Mistral / Radius）。手写 route 同时新增
+  `google-generative-ai` 协议，Google 只需 key 即可用（旧目录里这些协议被直接过滤掉）。
+- 新增这些 provider 的 URL 模板（Bedrock region、Azure resource、Vertex location）；
+  `openai-codex` 仍是 OAuth-only（实例内登录，不参与平台套餐）。
+- 限制（DSH 行为）：catalog route 的 route key 必须等于 catalog provider id，所以
+  同一用户对同一 catalog-route provider 只渲染第一个套餐；其余在 `sync` 时跳过并打印
+  `catalog route <provider> is already used by another plan; skipped`，不会静默覆盖
+  YAML / relay 路由。
+- L2：保存或轮换 Cloudflare 套餐 key 时，若 provider 的 `account_id` 未填，用该 token
+  调 `GET /client/v4/accounts`；只有恰好看到一个账户才自动写入 provider 参数；
+  多个账户保持手填（共享字段不替多套餐乱猜），`gateway_id` 仍手填。
+- 平台 `sync` 迁移把 catalog-route provider 的 `auth.type` 对齐原生 SDK（探测/用量
+  请求头正确）；docs/11 §1.5/§1.7 更新；docs/26 L1/L2 标记完成；
+  VERSION/APKBUILD = 1.9.375
+
 ## 1.9.374（provider 审计：只有 Cloudflare 真正需要额外参数；修端点与误报）
 
 - 审计 DSH 目录里的 provider（按平台可代理的三种协议）：

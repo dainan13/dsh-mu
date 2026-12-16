@@ -2101,6 +2101,9 @@ def sync_all(st: dict):
         for _pid in migrate_provider_endpoints():
             info(f"provider {_pid}: 模型端点按目录修正（url_template）")
     with contextlib.suppress(Exception):
+        for _pid in migrate_provider_auth():
+            info(f"provider {_pid}: 认证头按原生 SDK 修正")
+    with contextlib.suppress(Exception):
         for _name in migrate_instance_default_limits(st):
             info(f"instance {_name}: 抬到新默认限额（2 核 / 2G / 1.8G 软限）")
         for _pid in fill_provider_model_limits():
@@ -4384,6 +4387,8 @@ server {{
         set $relay_scheme "https";
         set $relay_auth "";
         set $relay_xkey "";
+        set $relay_apikey "";
+        set $relay_xgoogkey "";
         set $relay_plan "";
         set $relay_instance "";
         set $relay_route "";
@@ -4401,6 +4406,8 @@ server {{
         proxy_set_header Host $relay_host;
         proxy_set_header Authorization $relay_auth;
         proxy_set_header x-api-key $relay_xkey;
+        proxy_set_header api-key $relay_apikey;
+        proxy_set_header x-goog-api-key $relay_xgoogkey;
         proxy_set_header X-Relay-Plan $relay_plan;
         proxy_set_header X-Relay-Instance $relay_instance;
         proxy_ssl_server_name on;
@@ -9719,7 +9726,31 @@ PROVIDER_URL_TEMPLATES = {
                               ["account_id", "gateway_id"]),
     "cloudflare-workers-ai":
         ("https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1", ["account_id"]),
+    # Providers whose native DSH adapter does its own protocol/auth: the platform
+    # routes them by reusing the installed catalog provider (L1). They still need
+    # their endpoint parameters; the token itself is the single credential.
+    "amazon-bedrock": ("https://bedrock-runtime.{region}.amazonaws.com", ["region"]),
+    "azure": ("https://{resource}.openai.azure.com/openai/v1", ["resource"]),
+    "azure-openai-responses": ("https://{resource}.openai.azure.com/openai/v1", ["resource"]),
+    "google-vertex": ("https://{location}-aiplatform.googleapis.com", ["location"]),
+    "google": ("https://generativelanguage.googleapis.com/v1beta", []),
+    "mistral": ("https://api.mistral.ai", []),
+    "radius": ("https://radius.pi.dev/v1", []),
 }
+
+# How the relay must inject the plan token for each catalog-route provider.
+# The DSH catalog provider itself is reused, so these are the only headers its
+# native SDK expects; Codex remains OAuth-only and is not in this map.
+CATALOG_ROUTE_AUTH = {
+    "amazon-bedrock": "bearer",
+    "azure": "api-key",
+    "google-vertex": "x-goog-api-key",
+    "mistral": "bearer",
+    "radius": "bearer",
+}
+# Old platform packages used the wire-protocol name as the id; the current DSH
+# catalog provider is `azure`.
+CATALOG_ROUTE_ALIAS = {"azure-openai-responses": "azure"}
 # The harness catalog spells some URL slots env-style ({CLOUDFLARE_ACCOUNT_ID}),
 # while our editable fields are lowercase (account_id). Normalise before resolving,
 # or a filled value never reaches endpoint or is never reported as missing.
@@ -9756,6 +9787,7 @@ PROVIDER_OPTIONAL_FIELDS = {
     "cloudflare-workers-ai": ["account_id"],
     "cloudflare-ai-gateway": ["account_id", "gateway_id"],
     "azure": ["resource"],
+    "azure-openai-responses": ["resource"],
     "amazon-bedrock": ["region"],
     "google-vertex": ["location"],
 }
@@ -9857,8 +9889,8 @@ def dsh_provider_catalog(force: bool = False) -> list[dict]:
         for pid, row in sorted(cat.items()):
             row = row if isinstance(row, dict) else {}
             models = row.get("models") or []
-            supported, apis = provider_protocol_support(models)
-            usable = [m for m in models if str(m.get("api") or "") in LLM_PATCH_APIS]
+            supported, apis = provider_protocol_support(models, pid)
+            usable = [m for m in models if provider_model_is_usable(pid, m)]
             needs: list[str] = []
             reason = ""
             if pid in PROVIDER_NEEDS_USER:
@@ -10591,10 +10623,21 @@ def sane_limits(context_window, max_tokens) -> tuple[int, int]:
     return ctx, mx
 
 
-def provider_protocol_support(models: list[dict]) -> tuple[bool, list[str]]:
+def provider_model_is_usable(pid: str, model: dict) -> bool:
+    """Whether one model can be served by a platform plan for this provider."""
+    if CATALOG_ROUTE_ALIAS.get(str(pid or ""), str(pid or "")) in CATALOG_ROUTE_AUTH:
+        # Native DSH catalog providers: the platform reuses the installed adapter
+        # (bedrock-converse-stream, azure-openai-responses, google-vertex, …).
+        return True
+    return str(model.get("api") or "") in LLM_PATCH_APIS
+
+
+def provider_protocol_support(models: list[dict],
+                              provider: str = "") -> tuple[bool, list[str]]:
     """这个 provider 的模型有没有我们发得出的协议（纯函数，可单测 ✓）"""
     apis = sorted({str(m.get("api") or "") for m in models if m.get("api")})
-    usable = [a for a in apis if a in LLM_PATCH_APIS]
+    native = CATALOG_ROUTE_ALIAS.get(provider, provider) in CATALOG_ROUTE_AUTH
+    usable = [a for a in apis if a in LLM_PATCH_APIS or native]
     return bool(usable), apis
 
 
@@ -10874,6 +10917,33 @@ def migrate_provider_endpoints() -> list[str]:
     return changed
 
 
+def migrate_provider_auth() -> list[str]:
+    """Align provider-package auth.type with the native SDK header (for probes/usage)."""
+    changed: list[str] = []
+    folder = provider_dir()
+    entries: list[str] = []
+    with contextlib.suppress(OSError):
+        entries = sorted(os.listdir(folder))
+    for entry in entries:
+        if not entry.endswith(".json"):
+            continue
+        path = f"{folder}/{entry}"
+        with contextlib.suppress(ValueError, OSError):
+            pkg = json.loads(read_text(path) or "{}")
+        if not isinstance(pkg, dict):
+            continue
+        pid = str(pkg.get("id") or entry[:-5])
+        want = (CATALOG_ROUTE_AUTH.get(CATALOG_ROUTE_ALIAS.get(pid, pid))
+                or ("x-goog-api-key" if pid == "google" else ""))
+        if not want or (pkg.get("auth") or {}).get("type") == want:
+            continue
+        pkg["auth"] = {"type": want}
+        atomic_write(path, json.dumps(pkg, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
+                     mode=0o644)
+        changed.append(pid)
+    return changed
+
+
 def migrate_provider_declared() -> list[str]:
     """给历史 provider 包补 declared_params（界面要能改已填过的字段）"""
     changed = []
@@ -10929,7 +10999,7 @@ def provider_import_from_catalog(pid: str, params: dict | None = None) -> tuple[
     models = row.get("models") or []
     if not models:
         return False, f"{pid} has no model catalog"
-    supported, apis = provider_protocol_support(models)
+    supported, apis = provider_protocol_support(models, pid)
     if pid in PROVIDER_NEEDS_USER or not supported:
         return False, f"{pid}: {provider_unsupported_note(pid, apis)}"
     params = {str(k): str(v) for k, v in (params or {}).items() if str(v).strip()}
@@ -10938,7 +11008,7 @@ def provider_import_from_catalog(pid: str, params: dict | None = None) -> tuple[
         # which the platform keeps per plan; the package only records that fact.
         params = {}
     usable = [m for m in models
-              if m.get("id") and str(m.get("api") or "") in LLM_PATCH_APIS]
+              if m.get("id") and provider_model_is_usable(pid, m)]
     if not usable:
         return False, f"{pid}: 没有可代理协议的模型（{provider_unsupported_note(pid, apis)}）"
     known = dsh_provider_base_urls()
@@ -10947,13 +11017,16 @@ def provider_import_from_catalog(pid: str, params: dict | None = None) -> tuple[
         return False, (f"{pid} has no known endpoint (the harness ships none and we have "
                        f"no preset); import it as JSON with an explicit base_url")
     api = next((m.get("api") for m in usable if m.get("api")), "openai-completions")
+    catalog_id = CATALOG_ROUTE_ALIAS.get(pid, pid)
+    auth_type = (CATALOG_ROUTE_AUTH.get(catalog_id)
+                 or ("x-goog-api-key" if api == "google-generative-ai" else "bearer"))
     pkg = {
         "schema": "dsh-mu.provider/v1",
         "id": pid,
         "label": pid,
         "base_url": base_url,
         "url_template": base_url,
-        "auth": {"type": "bearer"},
+        "auth": {"type": auth_type},
         "api": api,
         "origin": "dsh",
         # 缺槽位**不禁用**：套餐可以保存，真正调用时由 relay 给出中文提示 ✓
@@ -16206,8 +16279,8 @@ def validate_provider_package(doc) -> tuple[dict, list[str]]:
     label = str(doc.get("label") or pid).strip()
     auth = doc.get("auth") if isinstance(doc.get("auth"), dict) else {}
     auth_type = str(auth.get("type") or "bearer").strip()
-    if auth_type not in ("bearer", "x-api-key"):
-        problems.append("auth.type must be 'bearer' or 'x-api-key'")
+    if auth_type not in ("bearer", "x-api-key", "api-key", "x-goog-api-key"):
+        problems.append("auth.type must be 'bearer', 'x-api-key', 'api-key' or 'x-goog-api-key'")
     base_url = str(doc.get("base_url") or doc.get("baseURL") or "").strip()
     if not base_url.startswith(("http://", "https://")):
         problems.append("base_url must be an http(s) URL")
@@ -16371,9 +16444,14 @@ def provider_auth_headers(pkg: dict, key: str, instance: str | None = None) -> d
     headers = {}
     for name, value in (pkg.get("headers") or {}).items():
         headers[name] = value.replace("{session}", f"dsh-mu-{instance}" if instance else "dsh-mu")
-    if (pkg.get("auth") or {}).get("type") == "x-api-key":
+    auth_type = str((pkg.get("auth") or {}).get("type") or "bearer")
+    if auth_type == "x-api-key":
         headers["x-api-key"] = key
         headers.setdefault("anthropic-version", "2023-06-01")
+    elif auth_type == "api-key":
+        headers["api-key"] = key
+    elif auth_type == "x-goog-api-key":
+        headers["x-goog-api-key"] = key
     else:
         headers["Authorization"] = f"Bearer {key}"
     return headers
@@ -16543,6 +16621,37 @@ def plan_key_path(pid: str) -> str:
     return f"{PLANS_DIR}/{pid}.key"
 
 
+CLOUDFLARE_ACCOUNT_PROVIDERS = ("cloudflare-workers-ai", "cloudflare-ai-gateway")
+
+
+def cloudflare_auto_account(pid: str, key: str) -> str:
+    """Derive a missing Cloudflare account_id from the plan token.
+
+    Cloudflare tokens can list accounts at /client/v4/accounts. Fill the provider
+    package only when the token sees exactly one account and account_id is unset;
+    a provider-level field shared by all plans must never be guessed among several.
+    Returns the account id that was filled ('' when nothing changed).
+    """
+    if str(pid) not in CLOUDFLARE_ACCOUNT_PROVIDERS or not str(key or "").strip():
+        return ""
+    pkg = load_provider_package(pid)
+    if not pkg or str((pkg.get("params") or {}).get("account_id") or "").strip():
+        return ""
+    status, payload = provider_http_json(
+        "GET", "https://api.cloudflare.com/client/v4/accounts?per_page=50",
+        pkg, str(key).strip(), timeout=8.0)
+    if status != 200 or not isinstance(payload, dict) or not payload.get("success"):
+        return ""
+    accounts = [a for a in (payload.get("result") or [])
+                if isinstance(a, dict) and a.get("id")]
+    if len(accounts) != 1:
+        return ""
+    account_id = str(accounts[0]["id"])
+    with contextlib.suppress(Exception):
+        provider_set_params(pid, {"account_id": account_id})
+    return account_id
+
+
 def save_plan(plan: dict, key: str | None = None) -> dict:
     """Persist a plan (and its credential, if one was supplied)."""
     os.makedirs(PLANS_DIR, exist_ok=True)
@@ -16568,6 +16677,11 @@ def save_plan(plan: dict, key: str | None = None) -> dict:
         atomic_write(path, key.strip() + "\n", mode=0o600)
         os.chmod(path, 0o600)
         plan["has_key"] = bool(key.strip())
+        # L2: Cloudflare needs account_id in the URL; derive it from the token when
+        # the provider still has it unset (only when the token sees one account).
+        if pid:
+            with contextlib.suppress(Exception):
+                cloudflare_auto_account(pid, key.strip())
     plan.setdefault("has_key", os.path.exists(plan_key_path(plan["id"])))
     atomic_write(f"{PLANS_DIR}/{plan['id']}.json",
                  json.dumps(plan, indent=2, sort_keys=True) + "\n", mode=0o600)
@@ -16815,9 +16929,13 @@ def plan_is_copilot(plan: dict) -> bool:
 
 
 def relay_auth_type(route: dict) -> str:
-    """How the provider wants its key: `bearer` or `x-api-key`."""
+    """How the provider wants its key: bearer / x-api-key / api-key / x-goog-api-key."""
+    if route.get("catalog_auth"):
+        return str(route["catalog_auth"])
     if str(route.get("auth") or "") == "copilot":
         return "bearer"
+    if str(route.get("api") or "") == "google-generative-ai":
+        return "x-goog-api-key"
     headers = {k.lower(): v for k, v in (route.get("headers") or {}).items()}
     for key in headers:
         if key in ("x-api-key", "api-key"):
@@ -16835,9 +16953,16 @@ def relay_document(st: dict) -> dict:
     for name, inst in sorted((st.get("instances") or {}).items()):
         user = str(inst.get("user") or name)
         routes = {}
-        for plan in plans_for_user(user):
+        used_routes: set[str] = set()
+        # Same order and duplicate rule as plans_patch_yaml: a catalog route key is
+        # the provider id, so the same plan wins in both places.
+        for plan in sorted(plans_for_user(user),
+                           key=lambda p: (str(p.get("name") or p["id"]))):
             key = plan_key(plan)
             for route in plan_routes(plan, user):
+                if route["route"] in used_routes:
+                    continue
+                used_routes.add(route["route"])
                 keyless = bool(route.get("keyless"))
                 if plan_is_copilot(plan):
                     # Copilot: the route's credential is the short-lived token minted
@@ -17469,9 +17594,18 @@ def set_plan_models(plan: dict, models: list[str], select_all_available: bool = 
             "default_model": plan.get("default_model") or ""}
 
 
-# The only wire protocols `llm-pi-ai`'s config schema accepts (validated by the plugin
-# itself; anything else fails the whole row).
-LLM_PATCH_APIS = ("openai-completions", "openai-responses", "anthropic-messages")
+# Wire protocols a hand-declared `llm-pi-ai` route may name. google-generative-ai is
+# the fourth protocol the adapter's PROTOCOLS table exposes; the catalog-only native
+# protocols (bedrock/azure/vertex/mistral/pi-messages) are served by reusing the
+# installed DSH catalog provider (route key = catalog provider id) instead.
+LLM_PATCH_APIS = ("openai-completions", "openai-responses", "anthropic-messages",
+                  "google-generative-ai")
+
+
+def catalog_route_id(pid: str) -> str:
+    """Catalog provider id a plan route must use to reuse DSH's native adapter ('' = none)."""
+    mapped = CATALOG_ROUTE_ALIAS.get(str(pid or ""), str(pid or ""))
+    return mapped if mapped in CATALOG_ROUTE_AUTH else ""
 
 
 def plan_routes(plan: dict, user: str) -> list[dict]:
@@ -17479,15 +17613,16 @@ def plan_routes(plan: dict, user: str) -> list[dict]:
     pkg = plan_package(plan)
     if not pkg:
         return []
+    provider_id = str(pkg.get("id") or "")
+    catalog_route = catalog_route_id(provider_id)
     subset = [m for m in (plan.get("models") or []) if m]
     available = plan_available_set(plan)
     models = []
     for m in pkg["models"]:
-        # llm-pi-ai's schema accepts exactly three wire protocols; a single model with
-        # any other one (google-generative-ai, bedrock-converse-stream, …) makes the
-        # whole config invalid, the plugin never activates, and EVERY provider of the
-        # instance disappears. Drop them here instead of poisoning the patch.
-        if str(m.get("api") or "") not in LLM_PATCH_APIS:
+        # Hand-declared routes may only name protocols the adapter can build without
+        # the catalog provider; catalog-route providers (Bedrock/Vertex/Azure/…)
+        # reuse DSH's own adapter and keep their native protocol names.
+        if not provider_model_is_usable(provider_id, m):
             continue
         if subset and m["id"] not in subset:
             continue
@@ -17498,6 +17633,37 @@ def plan_routes(plan: dict, user: str) -> list[dict]:
         models.append(m)
     if not models:
         return []
+    api_key_env = (plan_key_env(plan["id"])
+                   if (not pkg.get("keyless") or relay_enabled(load_config()))
+                   else None)
+    if catalog_route:
+        # DSH only reuses an installed catalog provider when the route key IS the
+        # catalog provider id; the patch therefore omits `api`/`baseURL` per model
+        # and lets that adapter build its own requests (with our token placeholder).
+        return [{
+            "route": catalog_route,
+            "catalog": True,
+            "display_name": plan.get("name") or plan["id"],
+            "base_url": str(pkg.get("base_url") or ""),
+            "protocols": {},
+            "api": str(models[0].get("api") or pkg.get("api") or ""),
+            "catalog_auth": CATALOG_ROUTE_AUTH[catalog_route],
+            "api_key_env": api_key_env,
+            "keyless": bool(pkg.get("keyless")),
+            "auth": "",
+            "headers": dict(pkg.get("headers") or {}),
+            "models": [{"id": m["id"], "api": m.get("api"), "name": m.get("name"),
+                        "contextWindow": m.get("contextWindow"),
+                        "maxTokens": m.get("maxTokens"),
+                        "inputModalities": m.get("inputModalities"),
+                        "reasoningEfforts": m.get("reasoningEfforts")} for m in models],
+            "default_model": next(
+                (m for m in (plan.get("default_model"),
+                             pkg.get("default_model"), models[0]["id"])
+                 if m and any(r["id"] == m for r in models)),
+                models[0]["id"]),
+            "plan": plan,
+        }]
     # One route per plan. A plan's models may speak several wire protocols, and those
     # protocols may live on different upstream bases (opencode-go publishes three), so
     # the route carries a `protocols` map (protocol -> upstream base) and every model
@@ -17570,9 +17736,18 @@ def plans_patch_yaml(user: str, instance: str,
     relay_port = int(cfg.get("relay_listen", 8099) or 8099)
     routes: list[dict] = []
     credentials: dict[str, str] = {}
+    used_routes: set[str] = set()
     for plan in sorted(plans, key=lambda p: (str(p.get("name") or p["id"]))):
         key = plan_key(plan)
         for route in plan_routes(plan, user):
+            if route["route"] in used_routes:
+                # A catalog route's key is the installed provider id, so two plans
+                # for the same catalog-route provider collide; keep the first and
+                # say so rather than silently overwriting a YAML key.
+                warn(f"plan {plan.get('id')}: catalog route {route['route']} "
+                     "is already used by another plan; skipped")
+                continue
+            used_routes.add(route["route"])
             if relay:
                 # The real key stays in the gateway; the instance gets a URL that
                 # points at the local relay plus the placeholder as its credential.
@@ -17610,7 +17785,9 @@ def plans_patch_yaml(user: str, instance: str,
             f"        displayName: {json.dumps(MODELS_LOCK_PREFIX + str(route['display_name']), ensure_ascii=False)}",
             *([] if (route.get("keyless") and not relay) or not route.get("api_key_env")
               else [f"        apiKeyEnv: {route['api_key_env']}"]),
-            f"        api: {route['api']}",
+            # A catalog route must not name api (that would send buildProvider down
+            # the hand-declared protocol path instead of reusing the catalog adapter).
+            *([] if route.get("catalog") else [f"        api: {route['api']}"]),
             f"        baseURL: {json.dumps(route['base_url'])}",
         ]
         headers = dict(route["headers"])
@@ -17624,12 +17801,14 @@ def plans_patch_yaml(user: str, instance: str,
             lines.append(f"          - id: {json.dumps(m['id'], ensure_ascii=False)}")
             # A plan whose models speak different protocols needs a per-model base so the
             # relay can pick the matching upstream. One protocol for everything (the
-            # common case) keeps the route-level baseURL only.
-            if m.get("protocol") and len(route.get("protocols") or {}) > 1:
-                lines.append("            baseURL: " + json.dumps(
-                    f"{route['base_url']}/{m['protocol']}", ensure_ascii=False))
-            if m.get("api") and m["api"] != route["api"]:
-                lines.append(f"            api: {m['api']}")
+            # common case) keeps the route-level baseURL only. Catalog routes leave the
+            # native adapter's protocol/endpoint resolution to DSH itself.
+            if not route.get("catalog"):
+                if m.get("protocol") and len(route.get("protocols") or {}) > 1:
+                    lines.append("            baseURL: " + json.dumps(
+                        f"{route['base_url']}/{m['protocol']}", ensure_ascii=False))
+                if m.get("api") and m["api"] != route["api"]:
+                    lines.append(f"            api: {m['api']}")
             for key_name, field in (("name", "name"), ("contextWindow", "contextWindow"),
                                     ("maxTokens", "maxTokens")):
                 if m.get(key_name):
