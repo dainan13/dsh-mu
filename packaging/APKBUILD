@@ -14,7 +14,7 @@
 #
 # Maintainer: dsh-mu maintainers <maintainers@dsh-mu.invalid>
 pkgname=dsh-mu
-pkgver=1.9.368
+pkgver=1.9.369
 pkgrel=0
 pkgdesc="DeepSeek Harness multi-instance platform (gateway, jail runner, admin API)"
 url="https://github.com/deepseek-ai/dsh"
@@ -38,6 +38,7 @@ prepare() {
 	default_prepare
 	# Fail early rather than shipping a package with holes in it.
 	for f in cli/dshmuctl.py cli/dsh-muctl jail/dsh-mu-jail jail/dsh-mu-cgroup-init \
+		jail/dsh-mu-probe.js jail/dsh-mu-musl-shim.js \
 		admin/dsh-mud admin/index.html gateway/dsh-mu-http.conf gateway/dsh-mu-server.conf \
 		tests/fresh-machine.py; do
 		[ -f "$startdir/../$f" ] || die "missing $f in the source tree"
@@ -51,6 +52,8 @@ package() {
 	install -Dm755 "$s/cli/dsh-muctl"           "$d/usr/local/sbin/dsh-muctl"
 	install -Dm755 "$s/jail/dsh-mu-jail"        "$d/usr/local/sbin/dsh-mu-jail"
 	install -Dm755 "$s/jail/dsh-mu-cgroup-init" "$d/usr/local/sbin/dsh-mu-cgroup-init"
+	install -Dm644 "$s/jail/dsh-mu-probe.js" "$d/usr/local/lib/dsh-mu/probe/dsh-mu-probe.js"
+	install -Dm644 "$s/jail/dsh-mu-musl-shim.js" "$d/usr/local/lib/dsh-mu/probe/dsh-mu-musl-shim.js"
 	install -Dm755 "$s/admin/dsh-mud"           "$d/usr/local/sbin/dsh-mud"
 
 	# library, gateway fragments and admin page

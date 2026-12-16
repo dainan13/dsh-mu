@@ -3,6 +3,20 @@
      不要写机器名/IP/客户信息/验证数字/日志路径。
      判断方法：这句话换成任何一台机器还成立吗？不成立就不写在这里。 -->
 
+## 1.9.369（修正：musl 上首次加载 koffi 时进程崩溃、实例反复重启）
+
+- DSH 运行时内置 koffi 3.1.1 在 Linux 上总是先加载 glibc 版
+  `@koromix/koffi-linux-x64/linux_x64/koffi.node`；musl（Alpine）下它在
+  Node 加载阶段抛 `std::system_error`，没人接住 → `std::terminate` / SIGABRT，
+  koffi 自己 JS 里回退 musl 版的 try/catch 根本执行不到
+- 触发条件：工具执行（起子进程）时首次加载 koffi → 进程崩、watchdog 重启实例；
+  用户看到的是“一发消息/一执行命令就重启”；不是 OOM、与模型无关
+- 平台在 jail 层加 `dsh-mu-musl-shim.js`：进程启动时把
+  `linux_x64/koffi.node` 的加载改到同包 `musl_x64/koffi.node`（存在才改）；
+  与 PROBE 开关无关，serve/shell/exec 都生效
+- 探针仍照常工作；后续 DSH 运行时把 koffi 升到 ≥3.3 后此垫片可移除
+- docs/25 补「子进程/工具调用崩溃（koffi musl）」一节
+
 ## 1.9.368（修正：故障注入触发后，下一次发送报 reading 'provider'）
 
 - `@dsh-mu/dsh-client-models` 的 `agent/request` 钩子没有调用 `next()`：

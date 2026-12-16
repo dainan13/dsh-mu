@@ -306,6 +306,11 @@ fi
 hostname "$NAME" 2>/dev/null || true
 
 # ---------------------------------------------------------------- enter jail
+# musl 兼容垫片（与 PROBE 开关无关）：DSH 内置 koffi 3.1.1 在 musl 上会先加载
+# glibc 版并在 dlopen 里 abort；垫片把它改到 musl 版。详见 dsh-mu-musl-shim.js。
+if [ -f "$ROOTFS$PROBE_JAIL/dsh-mu-musl-shim.js" ]; then
+	export NODE_OPTIONS="${NODE_OPTIONS:-} --require $PROBE_JAIL/dsh-mu-musl-shim.js"
+fi
 JAIL_BIN=/bin/sh
 RUN_CMD=""
 case "$DSHMU_MODE" in
