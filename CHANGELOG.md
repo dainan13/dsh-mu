@@ -3,6 +3,66 @@
      不要写机器名/IP/客户信息/验证数字/日志路径。
      判断方法：这句话换成任何一台机器还成立吗？不成立就不写在这里。 -->
 
+## 1.9.373（改进：扩展更新时实例插件与 profile / lock 一并收敛）
+
+- 扩展升级 / `dsh-muctl ext reload` 本来就会把新插件推给所有实例（jail 型走
+  `install_phase`，system 型走 `install_ext_plugin_dir`）；但实例的 dependencies
+  规格和 pnpm-lock 要等下一次 `sync` / 实例启动才收敛到新镜像，期间 DSH 的
+  `pnpm install --frozen-lockfile` 修复路径可能看到旧 lock
+- `ext reload` 刷新扩展插件镜像后，现在立即对所有实例执行
+  `materialize_platform_plugins()`：依赖规格指向新镜像、node_modules 与镜像
+  版本一致、lock 的 directory 解析同步更新 —— 扩展更新后实例插件立即处于
+  可加载、可安装、可校验的一致状态
+- VERSION/APKBUILD = 1.9.373
+
+## 1.9.372（修正：平台插件的 node_modules / pnpm-lock 与镜像同步）
+
+- 1.9.371 只改了 package.json 的依赖规格，没有同步 node_modules 与 pnpm-lock.yaml：
+  某个实例的 node_modules/@dsh-mu/dsh-ssh 仍是旧的 2.1.0（只声明兼容 0.2.x），
+  DSH 在 0.3.0-rc.2 下判为不兼容；旧 lock 还记着 `.cache/…2.1.0.tgz`，
+  pnpm 重装时会照 lock 把旧版本再装回来
+- `materialize_platform_plugins()` 现在对镜像插件：node_modules 版本与镜像不一致
+  （或缺失）就从镜像同步；并把 pnpm-lock.yaml 的 importer/packages/snapshots
+  改写成 `file:/opt/dsh-mu-plugins/<dir>` 的 directory 解析，清掉旧 tgz 条目
+  （否则 DSH 的 `pnpm install --frozen-lockfile` 修复路径会看到规格不一致）；
+  目录依赖的 packages 条目同时带上镜像包的 engines / peerDependencies /
+  peerDependenciesMeta（frozen-lockfile 会校验这些字段）
+- 非镜像的策略插件（github/npm）把 dependencies 规格与 lockfile 的 importer
+  specifier 对齐，避免改完 package.json 后重装/frozen 校验报规格不一致
+- VERSION/APKBUILD = 1.9.372
+
+## 1.9.371（修正：平台插件依赖用稳定本地规格，可见 + pnpm 不联网）
+
+- 1.9.370 为修 pnpm 404 把平台插件从 `dependencies` 摘掉 → 插件从 DSH「已安装插件」
+  列表消失，且 DSH 下次启动会按 package.json 裁剪 node_modules（历史问题回归）
+- 正解：依赖保留，但规格写成实例里只读的平台镜像
+  `"@dsh-mu/dsh-ssh": "file:/opt/dsh-mu-plugins/<dir>"`：
+  DSH 列表看得见、pnpm 只在本地解析（不会去 npm 404）、镜像持久不会悬空
+- 扩展随包插件（`bundles/*.tgz`）在 `ext reload` / `sync` 时解包镜像到
+  `BUNDLED_PLUGINS_DIR`（实例里即 `/opt/dsh-mu-plugins/`）；扩展插件仍由扩展策略
+  push/preinstall 下发，不再被 `ensure_bundled_plugins` 当作平台自带强制装
+- `reconcile_protected_plugins` 恢复依赖时用稳定规格（镜像优先，其次 policy spec；
+  绝不写 `"*"`）；`materialize_platform_plugins` 把历史 `"*"`、`.cache/…tgz`
+  规格改写为镜像规格，并在 node_modules 缺失时从镜像补回
+- docs/13、docs/35 按最终形态改写；`dsh-muctl sync` 可直接修复已有 profile
+
+## 1.9.370（中间修复：修 pnpm 404 时摘掉了平台插件依赖，已由 1.9.371 修正）
+
+- 症状：在 DSH 里给实例装任意插件时 pnpm 报
+  `[ERR_PNPM_FETCH_404] GET .../@dsh-mu%2Fdsh-ssh: Not Found`，安装被中断
+- 根因：`reconcile_protected_plugins` 在每次 `sync` / 启动时把策略插件的
+  dependencies 规格补回 `"*"`（`@dsh-mu/dsh-ssh`、`@dsh-mu/dsh-client-smb`、
+  `dsh-better-workspace-file-manager` 等）；这些包由平台/扩展随包分发、不在 npm，
+  pnpm 一解析整个 profile 就 404
+- 修复：reconcile 只补 `dsh.profile.bundles` 条目，**不再写 dependencies**；
+  平台插件的形态统一为 `node_modules` 下的真实目录 + bundles（由
+  `materialize_platform_plugins` 保证，用户装插件不会冲掉）
+- `materialize_platform_plugins` 增加清理历史 `"*"` 依赖，并在 `sync` 与实例启动时都执行，
+  升级后无需重启实例即可恢复插件安装
+- docs/13 补「平台插件在 profile 里的形态」；docs/35 补「扩展自带插件的分发约定」
+- **注意**：本版"不写 dependencies"的方案会让插件从 DSH 已安装列表消失并在下次启动被
+  pnpm 裁剪 —— 已由 1.9.371 改为稳定 `file:/opt/dsh-mu-plugins/<dir>` 规格
+
 ## 1.9.369（修正：musl 上首次加载 koffi 时进程崩溃、实例反复重启）
 
 - DSH 运行时内置 koffi 3.1.1 在 Linux 上总是先加载 glibc 版

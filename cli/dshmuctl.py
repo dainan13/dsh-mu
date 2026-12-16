@@ -2120,6 +2120,10 @@ def sync_all(st: dict):
     ensure_cgroup_service()
     with contextlib.suppress(Exception):
         heal_instance_plugin_specs(st)
+    # 扩展随包插件先进 /opt/dsh-mu-plugins 镜像，实例依赖才能写稳定的 file: 规格
+    with contextlib.suppress(Exception):
+        for _mirrored in mirror_extension_plugin_bundles(st):
+            info(f"extension plugin mirror: {_mirrored}")
     for name in st["instances"]:
         with contextlib.suppress(Exception):
             # `push` = apply to instances that already exist; `preinstall` is only used
@@ -2133,6 +2137,11 @@ def sync_all(st: dict):
         with contextlib.suppress(Exception):
             for change in reconcile_protected_plugins(st, name):
                 info(f"{name}: {change}")
+        # 平台插件的最终形态：node_modules 真实目录 + bundles，不留在 dependencies 里
+        # （旧版本 reconcile 留下的 "*" 也在这里清掉，否则用户装插件会被 npm 404 挡住）
+        with contextlib.suppress(Exception):
+            for change in materialize_platform_plugins(name, st):
+                info(f"{name}: platform plugin dependency normalized: {change}")
         render_instance_conf(st, name)
         render_service(st, name)
         # Model plans (provider + key per user) are rendered as launch patches.
@@ -3861,9 +3870,9 @@ def start_instance(st: dict, name: str, timeout: float = 900.0):
     # 平台插件的最终形态：node_modules 下的真实目录（不归 pnpm 管），
     # 这样用户用插件市场安装任何东西都不会把它们冲掉 ✓
     with contextlib.suppress(Exception):
-        moved = materialize_platform_plugins(name)
+        moved = materialize_platform_plugins(name, st)
         if moved:
-            info(f"{name}: materialized platform plugin(s): {', '.join(moved)}")
+            info(f"{name}: platform plugin dependency normalized: {', '.join(moved)}")
     # 声明了但文件不在了的 bundle 会让 DSH 在绑端口前退出 ✗ 启动前清掉 ✓
     with contextlib.suppress(Exception):
         for change in prune_stale_bundles(st, name):
@@ -8152,6 +8161,56 @@ def ext_import_bundles(manifest: dict) -> list[str]:
     return imported
 
 
+def mirror_extension_plugin_bundles(st: dict) -> list[str]:
+    """Mirror extension-shipped plugin tarballs into BUNDLED_PLUGINS_DIR.
+
+    An extension apk ships its client plugin as bundles/*.tgz. Mirroring the extracted
+    package next to the platform's own bundled plugins gives every instance a stable
+    read-only /opt/dsh-mu-plugins/<dir> to depend on: visible in DSH's plugin list and
+    resolvable by pnpm without asking the npm registry.
+    """
+    import shutil
+    import tarfile
+    import tempfile
+    changed: list[str] = []
+    for _spec, row in sorted((plugin_assets(st) or {}).items()):
+        row = row or {}
+        if str(row.get("source")) != "apk" or not row.get("managed_by"):
+            continue
+        name = str(row.get("name") or "")
+        version = str(row.get("version") or "")
+        src = str(row.get("file") or "")
+        if not name or not src or not os.path.exists(src):
+            continue
+        entry = name.split("/")[-1]
+        dst = f"{BUNDLED_PLUGINS_DIR}/{entry}"
+        cur: dict = {}
+        with contextlib.suppress(ValueError):
+            cur = json.loads(read_text(f"{dst}/package.json") or "{}")
+        if (os.path.isdir(dst) and str(cur.get("name")) == name
+                and str(cur.get("version")) == version):
+            continue
+        try:
+            tmp = tempfile.mkdtemp(prefix="dsh-mu-mirror-")
+            try:
+                with tarfile.open(src) as tf:
+                    tf.extractall(tmp, filter="data")
+                root = f"{tmp}/package" if os.path.isdir(f"{tmp}/package") else tmp
+                shutil.rmtree(dst, ignore_errors=True)
+                os.makedirs(BUNDLED_PLUGINS_DIR, exist_ok=True)
+                shutil.copytree(root, dst, dirs_exist_ok=True)
+                for root_dir, _dirs, files in os.walk(dst):
+                    os.chmod(root_dir, 0o755)
+                    for fname in files:
+                        os.chmod(os.path.join(root_dir, fname), 0o644)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            changed.append(f"{name} {version}")
+        except Exception as exc:  # noqa: BLE001
+            warn(f"extension plugin mirror failed for {name}: {exc}")
+    return changed
+
+
 def ext_reload(quiet: bool = False) -> dict:
     """Register/refresh every installed extension; retire the ones that vanished."""
     os.makedirs(EXT_CONF, exist_ok=True)
@@ -8290,8 +8349,19 @@ def ext_reload(quiet: bool = False) -> dict:
         if orphaned:
             save_state(st)
         report["retired"].append(name)
-        info(f"extension {name} removed from disk; service stopped, its plugin bundles "
+        info(f"extension {name} removed from disk; service stopped; its plugin bundles "
              f"are now marked orphaned")
+    with contextlib.suppress(Exception):
+        st_norm = load_state()
+        for line in mirror_extension_plugin_bundles(st_norm):
+            info(f"extension plugin mirror: {line}")
+        # 扩展更新时 install_phase 已把新插件文件写进实例；顺手把依赖规格和
+        # pnpm-lock 收敛到新镜像（不等下一次 sync/start），否则 profile 里还会
+        # 指着旧的 .cache tgz 或旧 lock。
+        for inst_name in sorted(st_norm.get("instances") or {}):
+            with contextlib.suppress(Exception):
+                for change in materialize_platform_plugins(inst_name, st_norm):
+                    info(f"{inst_name}: platform plugin dependency normalized: {change}")
     return report
 
 
@@ -8543,65 +8613,306 @@ def install_package_direct(name: str, pkg: str, asset: dict) -> tuple[bool, str]
     return True, f"direct-unpack {version} -> {target}"
 
 
-def materialize_platform_plugins(name: str) -> list[str]:
-    """把平台推送的插件从 pnpm 依赖里"摘出来"，改成 node_modules 下的真实目录。
+def _lockfile_importer_spec(prof: str, dep: str) -> str:
+    """Return the importer specifier pnpm-lock.yaml records for one dependency ('' if none)."""
+    text = read_text(f"{prof}/pnpm-lock.yaml")
+    if not text:
+        return ""
+    start = text.find("importers:")
+    if start < 0:
+        return ""
+    end = text.find("\npackages:", start)
+    seg = text[start:end if end > 0 else len(text)]
+    m = re.search(r"(?m)^      '?" + re.escape(dep) + r"'?:\n((?:        .*\n)+)", seg)
+    if not m:
+        return ""
+    ms = re.search(r"(?m)^        specifier: (.*)$", m.group(1))
+    return ms.group(1).strip().strip("'") if ms else ""
 
-    为什么：平台用 dependencies + file: 规格推送插件，而用户通过插件市场安装时
-    会跑 pnpm install 重写 node_modules/.pnpm；一旦 pnpm 认为"已安装"（lock 里记着、
-    源 tgz 却不在了），就会留下悬空链接 → DSH 报 "cannot resolve profile bundle"。
-    改成真实目录后，pnpm 不再拥有它们，用户怎么装都不会动到平台插件。
+
+def _sync_lockfile_mirror_deps(prof: str, profile: str, deps: dict[str, str]) -> list[str]:
+    """Make pnpm-lock.yaml (v9) agree with file:/opt/dsh-mu-plugins/<dir> dependencies.
+
+    pnpm trusts an existing lock resolution even when the importer specifier changed:
+    after package.json pointed at the 2.1.4 mirror, a stale lock entry still recreated
+    @dsh-mu/dsh-ssh@2.1.0 in node_modules from an old .cache tgz. DSH's plugin-manager
+    also runs `pnpm install --frozen-lockfile` when repairing a rejected install, so
+    lock entries must match package.json. Rewrite importer + packages + snapshots
+    entries for every mirror dependency (directory resolution, no integrity/tarball).
     """
+    path = f"{prof}/pnpm-lock.yaml"
+    text = read_text(path)
+    if not text or "lockfileVersion: '9" not in text:
+        return []
+    imp_at = text.find("importers:")
+    pkg_at = text.find("\npackages:")
+    if imp_at < 0 or pkg_at < 0:
+        return []
+    head = text[:imp_at]
+    imp = text[imp_at:pkg_at]
+    rest = text[pkg_at:]
+    prefix = f"file:{BUNDLED_PLUGINS_JAIL}/"
+    targets = [(dep, str(spec)[len(prefix):])
+               for dep, spec in deps.items() if str(spec).startswith(prefix)]
+    if not targets:
+        return []
+    changed: list[str] = []
+
+    # --- importers: specifier + version for each mirror dependency ---
+    for dep, entry in targets:
+        rel = os.path.relpath(f"{BUNDLED_PLUGINS_JAIL}/{entry}",
+                              f"/home/dsh/.dsh/profiles/{profile}")
+        lock_ver = f"file:{rel}"
+        block = (f"      '{dep}':\n        specifier: {prefix}{entry}\n"
+                 f"        version: {lock_ver}\n")
+        pat = re.compile(r"(?m)^      '?" + re.escape(dep) + r"'?:\n(?:        .*\n)+")
+        if pat.search(imp):
+            new_imp = pat.sub(lambda _m: block, imp, count=1)
+            if new_imp != imp:
+                imp = new_imp
+                changed.append(f"{dep}: lock importer")
+        else:
+            m = re.search(r"(?m)^    dependencies:\n", imp)
+            if m:
+                imp = imp[:m.end()] + block + imp[m.end():]
+                changed.append(f"{dep}: lock importer added")
+
+    # --- packages + snapshots: drop stale entries, add directory-resolution entry ---
+    lines = rest.splitlines(keepends=True)
+    headers = [i for i, line in enumerate(lines)
+               if re.match(r"^[a-z][a-z0-9-]*:[ \t]*\n?$", line)]
+
+    def _section_bounds(name: str) -> tuple[int, int] | None:
+        for i, line in enumerate(lines):
+            if line.rstrip() == f"{name}:":
+                end = len(lines)
+                for j in headers:
+                    if j > i:
+                        end = j
+                        break
+                return i + 1, end
+        return None
+
+    for dep, entry in targets:
+        rel = os.path.relpath(f"{BUNDLED_PLUGINS_JAIL}/{entry}",
+                              f"/home/dsh/.dsh/profiles/{profile}")
+        lock_ver = f"file:{rel}"
+        pkg_entry = (f"  '{dep}@{lock_ver}':\n"
+                     f"    resolution: {{directory: {rel}, type: directory}}\n")
+        meta: dict = {}
+        with contextlib.suppress(ValueError):
+            meta = json.loads(read_text(f"{BUNDLED_PLUGINS_DIR}/{entry}/package.json") or "{}")
+        for key in ("engines", "peerDependencies"):
+            val = meta.get(key)
+            if isinstance(val, dict) and val:
+                pkg_entry += f"    {key}:\n"
+                for k, v in sorted(val.items()):
+                    pkg_entry += f"      '{k}': '{v}'\n"
+        pdm = meta.get("peerDependenciesMeta")
+        if isinstance(pdm, dict) and pdm:
+            pkg_entry += "    peerDependenciesMeta:\n"
+            for k, v in sorted(pdm.items()):
+                pkg_entry += f"      '{k}':\n"
+                if isinstance(v, dict):
+                    for kk, vv in sorted(v.items()):
+                        if isinstance(vv, bool):
+                            pkg_entry += f"        {kk}: {'true' if vv else 'false'}\n"
+                        else:
+                            pkg_entry += f"        {kk}: '{vv}'\n"
+        snap_entry = f"  '{dep}@{lock_ver}': {{}}\n"
+        for name, entry_text in (("packages", pkg_entry), ("snapshots", snap_entry)):
+            bounds = _section_bounds(name)
+            if bounds is None:
+                continue
+            start, end = bounds
+            body = lines[start:end]
+            kept: list[str] = []
+            i = 0
+            removed = False
+            while i < len(body):
+                line = body[i]
+                if re.match(r"^  '?" + re.escape(dep) + r"@", line):
+                    removed = True
+                    i += 1
+                    while i < len(body):
+                        nxt = body[i]
+                        if nxt.strip() == "":
+                            i += 1
+                            continue
+                        if len(nxt) - len(nxt.lstrip(" ")) <= 2:
+                            break
+                        i += 1
+                    continue
+                kept.append(line)
+                i += 1
+            while kept and kept[-1].strip() == "":
+                kept.pop()
+            if kept:
+                kept.append("\n")
+            kept.extend(entry_text.splitlines(keepends=True))
+            kept.append("\n")
+            lines[start:end] = kept
+            if removed or entry_text not in body:
+                changed.append(f"{dep}: lock {name}")
+            headers = [i for i, line in enumerate(lines)
+                       if re.match(r"^[a-z][a-z0-9-]*:[ \t]*\n?$", line)]
+
+    new_text = head + imp + "".join(lines)
+    if not new_text.endswith("\n"):
+        new_text += "\n"
+    if new_text == text:
+        return []
+    with contextlib.suppress(OSError):
+        mode = os.stat(path).st_mode & 0o777
+        atomic_write(path, new_text, mode=mode or 0o644)
+        return changed
+    return []
+
+
+def bundled_plugin_dirs() -> dict[str, str]:
+    """package name -> directory name under BUNDLED_PLUGINS_DIR (platform + extension)."""
+    out: dict[str, str] = {}
+    with contextlib.suppress(OSError):
+        for entry in os.listdir(BUNDLED_PLUGINS_DIR):
+            src = f"{BUNDLED_PLUGINS_DIR}/{entry}"
+            if not os.path.isdir(src):
+                continue
+            with contextlib.suppress(ValueError):
+                meta = json.loads(read_text(f"{src}/package.json") or "{}")
+            if meta.get("name"):
+                out[str(meta["name"])] = entry
+    return out
+
+
+def platform_plugin_spec(st: dict, pkg: str, mirrors: dict[str, str] | None = None) -> str:
+    """Stable pnpm-resolvable dependency spec for a platform-managed plugin ('' if unknown).
+
+    Preference: the read-only mirror in /opt/dsh-mu-plugins (jail view of
+    BUNDLED_PLUGINS_DIR), then the policy's own spec (github:/npm range).
+    Never "*": pnpm turns that into an npm registry request for @dsh-mu/*, which
+    404s and blocks installing any other plugin in the profile.
+    """
+    if mirrors is None:
+        mirrors = bundled_plugin_dirs()
+    entry = mirrors.get(pkg)
+    if entry:
+        return f"file:{BUNDLED_PLUGINS_JAIL}/{entry}"
+    row = (plugin_policy(st) or {}).get(pkg) or {}
+    assets = plugin_assets(st) or {}
+    # Extension/asset-managed platform plugins must be served from the local mirror;
+    # their policy spec ("@dsh-mu/x@1.0") is not on npm — never fall back to it.
+    if row.get("managed_by") or any(
+            r and r.get("name") == pkg and r.get("managed_by")
+            for r in assets.values()):
+        return ""
+    spec = str(row.get("spec") or "").strip()
+    return "" if spec in ("", "*") else spec
+
+
+def _copy_plugin_dir(src: str, dest: str) -> bool:
+    """Replace dest with a real copy of src (dir or tgz); true when dest has a package.json."""
     import shutil
     import tarfile
     import tempfile
+    ok = False
+    with contextlib.suppress(Exception):
+        tmp = tempfile.mkdtemp(prefix="dsh-mu-plug-")
+        try:
+            if os.path.isdir(src):
+                shutil.copytree(src, tmp, dirs_exist_ok=True)
+                root = tmp
+            elif src.endswith(".tgz") and os.path.exists(src):
+                with tarfile.open(src) as tf:
+                    tf.extractall(tmp, filter="data")
+                root = f"{tmp}/package" if os.path.isdir(f"{tmp}/package") else tmp
+            else:
+                root = ""
+            if root:
+                if os.path.islink(dest):
+                    with contextlib.suppress(OSError):
+                        os.unlink(dest)
+                shutil.rmtree(dest, ignore_errors=True)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copytree(root, dest, dirs_exist_ok=True)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        ok = os.path.isdir(dest) and os.path.exists(f"{dest}/package.json")
+    return ok
+
+
+def materialize_platform_plugins(name: str, st: dict | None = None) -> list[str]:
+    """Normalize platform-plugin dependencies in one profile to a stable local spec.
+
+    Platform/extension plugins are mirrored read-only under /opt/dsh-mu-plugins in the
+    jail (host: BUNDLED_PLUGINS_DIR). The profile keeps a dependency on the mirror
+    (file:/opt/dsh-mu-plugins/<dir>):
+
+      · DSH's plugin manager lists installed plugins from dependencies → visible again
+      · pnpm keeps node_modules and resolves the dependency locally (no registry, no 404)
+      · the mirror is persistent, so no dangling link when a user installs another plugin
+
+    Legacy specs rewritten here: "*" (old reconcile_protected_plugins write) and
+    transient file:/home/dsh/.cache/dsh-mu-plugins/*.tgz entries. node_modules/<pkg> is
+    restored from the mirror when missing.
+    """
+    if st is None:
+        st = load_state()
+    policy = plugin_policy(st) or {}
+    mirrors = bundled_plugin_dirs()
     prof = f"{instance_home(name)}/.dsh/profiles/{instance_profile(name)}"
     pkg_path = f"{prof}/package.json"
     doc = json.loads(read_text(pkg_path) or "{}")
     deps = dict(doc.get("dependencies") or {})
-    if not deps:
-        return []
-    changed = []
+    changed: list[str] = []
     for dep, spec in list(deps.items()):
         spec = str(spec or "")
-        if not spec.startswith("file:"):
-            continue
-        src = spec[5:]
-        if not (src.startswith("/opt/dsh-mu-plugins/") or "/.cache/dsh-mu-plugins/" in src):
-            continue
-        scope, _, base = dep.rpartition("/")
-        dest_root = f"{prof}/node_modules/{scope}" if scope else f"{prof}/node_modules"
-        dest = f"{dest_root}/{base}"
-        # 已经是可用的真实目录 → 只从 dependencies 摘掉
-        ok = os.path.isdir(dest) and os.path.exists(f"{dest}/package.json")
-        if not ok:
-            with contextlib.suppress(Exception):
-                tmp = tempfile.mkdtemp(prefix="dsh-mu-plug-")
-                if os.path.isdir(src):
-                    shutil.copytree(src, tmp, dirs_exist_ok=True)
-                    shutil.rmtree(dest, ignore_errors=True)
-                    os.makedirs(dest_root, exist_ok=True)
-                    shutil.copytree(tmp, dest, dirs_exist_ok=True)
-                elif src.endswith(".tgz") and os.path.exists(src):
-                    with tarfile.open(src) as tf:
-                        tf.extractall(tmp, filter="data")
-                    root = f"{tmp}/package" if os.path.isdir(f"{tmp}/package") else tmp
-                    shutil.rmtree(dest, ignore_errors=True)
-                    os.makedirs(dest_root, exist_ok=True)
-                    shutil.copytree(root, dest, dirs_exist_ok=True)
-                shutil.rmtree(tmp, ignore_errors=True)
-            ok = os.path.isdir(dest) and os.path.exists(f"{dest}/package.json")
-        if ok:
-            deps.pop(dep, None)
-            changed.append(dep)
-    if changed:
-        doc["dependencies"] = deps
-        prof_bundles = list(((doc.get("dsh") or {}).get("profile") or {}).get("bundles") or [])
-        for dep in changed:
-            if dep not in prof_bundles:
-                prof_bundles.append(dep)
-        with contextlib.suppress(Exception):
-            doc.setdefault("dsh", {}).setdefault("profile", {})["bundles"] = prof_bundles
-        atomic_write(pkg_path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n", mode=0o600)
+        want: str | None = None
+        if spec.startswith(f"file:{BUNDLED_PLUGINS_JAIL}/"):
+            entry = spec[len(f"file:{BUNDLED_PLUGINS_JAIL}/"):]
+            if not os.path.isdir(f"{BUNDLED_PLUGINS_DIR}/{entry}"):
+                want = platform_plugin_spec(st, dep, mirrors) or None
+        elif dep in mirrors and (spec == "*" or (spec.startswith("file:") and "/.cache/dsh-mu-plugins/" in spec)):
+            want = platform_plugin_spec(st, dep, mirrors) or None
+        if want and want != spec:
+            deps[dep] = want
+            changed.append(f"{dep}: {spec or '?'} -> {want}")
+        final = str(deps.get(dep) or "")
+        if final.startswith(f"file:{BUNDLED_PLUGINS_JAIL}/"):
+            entry = final[len(f"file:{BUNDLED_PLUGINS_JAIL}/"):]
+            src = f"{BUNDLED_PLUGINS_DIR}/{entry}"
+            scope, _, base = dep.rpartition("/")
+            dest_root = f"{prof}/node_modules/{scope}" if scope else f"{prof}/node_modules"
+            dest = f"{dest_root}/{base}"
+            if os.path.isdir(src):
+                have = ""
+                with contextlib.suppress(ValueError):
+                    have = str(json.loads(read_text(f"{dest}/package.json") or "{}").get("version") or "")
+                have_mirror = ""
+                with contextlib.suppress(ValueError):
+                    have_mirror = str(json.loads(read_text(f"{src}/package.json") or "{}").get("version") or "")
+                if not have or (have_mirror and have != have_mirror):
+                    if _copy_plugin_dir(src, dest):
+                        changed.append(f"{dep}: node_modules synced from mirror "
+                                       f"({have or 'missing'} -> {have_mirror or 'mirror'})")
+        elif dep in policy:
+            # Non-mirror policy plugins (github/npm) belong to pnpm's registry specs:
+            # keep package.json in step with the resolution pnpm already locked so a
+            # later frozen install / plugin add does not see a changed specifier.
+            lock_spec = _lockfile_importer_spec(prof, dep)
+            if lock_spec and lock_spec != final:
+                deps[dep] = lock_spec
+                changed.append(f"{dep}: {final} -> {lock_spec} (match lockfile)")
+    changed.extend(_sync_lockfile_mirror_deps(prof, instance_profile(name), deps))
+    if not changed:
+        return []
+    doc["dependencies"] = deps
+    prof_bundles = list(((doc.get("dsh") or {}).get("profile") or {}).get("bundles") or [])
+    for dep, spec in deps.items():
+        if str(spec).startswith(f"file:{BUNDLED_PLUGINS_JAIL}/") and dep not in prof_bundles:
+            prof_bundles.append(dep)
+    with contextlib.suppress(Exception):
+        doc.setdefault("dsh", {}).setdefault("profile", {})["bundles"] = prof_bundles
+    atomic_write(pkg_path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n", mode=0o600)
     return changed
 
 
@@ -8897,7 +9208,13 @@ def reconcile_protected_plugins(st: dict, name: str) -> list[str]:
 
     DSH's own manager removes the dependency + the bundle entry from package.json
     before running pnpm, so a read-only node_modules alone would still "uninstall" it.
-    This puts the bookkeeping back; a restart re-applies the ro mount.
+    This puts the bundle bookkeeping back; a restart re-applies the ro mount.
+
+    The dependency is restored too, but with a stable local spec
+    (file:/opt/dsh-mu-plugins/<dir> from platform_plugin_spec) rather than the old
+    "*": DSH's plugin manager lists installed plugins from dependencies (without it the
+    plugin disappears from the UI and DSH prunes its node_modules), while "*" sent pnpm
+    to the npm registry for @dsh-mu/* (404) and blocked installing any other plugin.
     """
     profile = instance_profile(name)
     path = plugin_manifest_path(name)
@@ -8910,6 +9227,7 @@ def reconcile_protected_plugins(st: dict, name: str) -> list[str]:
         return []
     installed = installed_package_dirs(name) | {r["pkg"] for r in instance_plugins(name)}
     policy = plugin_policy(st)
+    mirrors = bundled_plugin_dirs()
     deps = doc.setdefault("dependencies", {})
     prof = ((doc.get("dsh") or {}).get("profile") or {})
     bundles = prof.get("bundles")
@@ -8921,8 +9239,10 @@ def reconcile_protected_plugins(st: dict, name: str) -> list[str]:
             continue
         if row.get("protected") or row.get("preinstall") or row.get("push"):
             if pkg not in deps:
-                deps[pkg] = deps.get(pkg, "*")
-                changed.append(f"{pkg}: dependency restored")
+                spec = platform_plugin_spec(st, pkg, mirrors)
+                if spec:
+                    deps[pkg] = spec
+                    changed.append(f"{pkg}: dependency restored ({spec})")
             if pkg not in bundles:
                 bundles.append(pkg)
                 changed.append(f"{pkg}: bundle re-enabled")
@@ -17519,6 +17839,14 @@ def ensure_bundled_plugins(st: dict, name: str) -> list[str]:
     uid = int(inst.get("uid", 0))
 
     recorded = set((st.get("config") or {}).get("bundled_plugins_recorded") or [])
+    # Extension-managed plugins (mirrored bundles/*.tgz) are owned by the extension
+    # policy: push/preinstall decides delivery, and reconcile/materialize keep their
+    # file:/opt dependency. Do not force them onto every instance as "bundled".
+    ext_managed = {
+        str(row.get("name")) for row in (plugin_assets(st) or {}).values()
+        if row and row.get("managed_by") and row.get("name")
+    } | {str(pkg) for pkg, row in (plugin_policy(st) or {}).items()
+         if row and row.get("managed_by")}
     for plugin in sorted(os.listdir(BUNDLED_PLUGINS_DIR)):
         src = f"{BUNDLED_PLUGINS_DIR}/{plugin}"
         if not os.path.isdir(src):
@@ -17526,6 +17854,8 @@ def ensure_bundled_plugins(st: dict, name: str) -> list[str]:
         with contextlib.suppress(ValueError):
             meta = json.loads(read_text(f"{src}/package.json") or "{}")
         pkg_name = str(meta.get("name") or plugin)
+        if pkg_name in ext_managed:
+            continue
         dst = f"{prof_dir}/node_modules/{pkg_name}"
         stale = True
         with contextlib.suppress(ValueError):
