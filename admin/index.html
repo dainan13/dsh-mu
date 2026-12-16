@@ -3379,20 +3379,31 @@ function confirmFixAll() {
 /* ── 批量导入 ─────────────────────────────────────────────────── */
 function confirmImportAll() {
   confirmModal({
-    title: '一键导入 41 个可托管 provider？',
-    sub: 'DSH 目录共 42 个；openai-codex 需要你在实例里登录，不参与批量导入',
-    okText: '导入 41 个',
+    title: '导入 DSH 目录里可托管的 provider？',
+    sub: '只导入平台能代理的协议；Bedrock / Vertex / Azure / Codex 等会在失败列表里说明原因',
+    okText: '开始导入',
     okClass: 'primary',
-    body: `<div class="stack-sm" style="max-height:190px;overflow:auto">
-        ${['deepseek', 'opencode-go', 'anthropic', 'google', 'groq', 'mistral', 'nvidia', 'openrouter', 'xai', 'zai'].map(p => `<div class="row" style="font-size:12px"><span class="mono">${p}</span><span class="spacer"></span><span class="faint">DSH 自带</span></div>`).join('')}
-        <div class="faint" style="font-size:11.5px">…另有 31 个</div>
-      </div>
-      <ul class="confirm-list" style="margin-top:10px">
+    body: `<ul class="confirm-list">
         <li><svg class="i i-sm no"><use href="#i-x"/></svg><span>已存在的同名 provider 配置文件会被覆盖</span></li>
-        <li><svg class="i i-sm no"><use href="#i-x"/></svg><span>需要参数的（如 amazon-bedrock 的 region）会先落成停用状态</span></li>
+        <li><svg class="i i-sm no"><use href="#i-x"/></svg><span>只填 key 就能用的不会被要求额外参数；Cloudflare 会留 account / gateway 待补</span></li>
         <li><svg class="i i-sm yes"><use href="#i-check"/></svg><span>不会自动建套餐；套餐与 key 不受影响</span></li>
       </ul>`,
-    onOk: () => toast('ok', '已导入 41 个', '其中 2 个需要参数，已落成停用状态'),
+    onOk: () => new Promise((resolve) => {
+      fetch('api/provider-import-all', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' }, body: '{}',
+      }).then(r => r.text().then(txt => {
+        let b = {}; try { b = txt ? JSON.parse(txt) : {}; } catch (e) {}
+        if (!r.ok) throw new Error(b.detail || b.error || r.statusText);
+        return b;
+      })).then((b) => {
+        const ok = (b.imported || []).length, fail = (b.failed || []).length;
+        toast(fail ? 'warn' : 'ok', `已导入 ${ok} 个 provider`,
+          fail ? `跳过 ${fail} 个：${(b.failed || []).slice(0, 2).join('；')}` : '');
+        if (window.dshmuWireAll) window.dshmuWireAll();
+        resolve();
+      }).catch(e => { toast('err', '导入失败', e.message); resolve(); });
+    }),
   });
 }
 
@@ -3621,11 +3632,42 @@ function importTemplate(name) {
   });
 }
 
+let DSH_PROVIDERS = [];
+let dshPicked = new Set();
+let dshFilter = 'all';
+const dshEsc = (v) => String(v == null ? '' : v)
+  .replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+async function loadDshCatalog() {
+  const tb = $('#dshRows');
+  if (tb) tb.innerHTML = '<tr><td colspan="5" class="muted" style="padding:18px 16px">读取 DSH 目录…</td></tr>';
+  try {
+    const [rc, rp] = await Promise.all([
+      fetch('api/provider-catalog', { credentials: 'same-origin' }),
+      fetch('api/packages', { credentials: 'same-origin' }).catch(() => null),
+    ]);
+    if (!rc.ok) throw new Error('HTTP ' + rc.status);
+    const cat = await rc.json();
+    let have = new Set();
+    if (rp && rp.ok) {
+      const pk = await rp.json();
+      have = new Set((pk.packages || []).map(p => String(p.id || p.provider || '')));
+    }
+    DSH_PROVIDERS = (cat.providers || []).map(p => Object.assign({}, p, {
+      imported: !!(p.imported || have.has(String(p.id || ''))),
+    }));
+    renderDshRows();
+  } catch (e) {
+    if (tb) tb.innerHTML = '<tr><td colspan="5" class="muted" style="padding:18px 16px">读取 DSH 目录失败：'
+      + dshEsc(e.message || e) + '</td></tr>';
+    toast('err', '读取 DSH 目录失败', String(e.message || e));
+  }
+}
+
 function openDshPicker() {
   dshPicked.clear(); dshFilter = 'all';
   openModal({
     title: '从 DSH 目录添加',
-    sub: 'DSH 自带 42 个 provider；能平台托管的 41 个，openai-codex 需要你在实例里登录。',
+    sub: 'DSH 自带的 provider；平台能代理的才能导入，不能代理的会说明原版需要什么（Bedrock / Vertex / Azure / Codex 等）',
     size: 'wide',
     body: `<div class="row" style="margin-bottom:10px">
         <div class="input-wrap" style="width:230px"><svg class="i i-sm"><use href="#i-search"/></svg>
@@ -3647,7 +3689,7 @@ function openDshPicker() {
           <tbody id="dshRows"></tbody>
         </table>
       </div>
-      <p class="hint">勾选后点「导入选中」。已导入的会被覆盖（覆盖前会再问一次）；需要参数的先落成停用状态。</p>`,
+      <p class="hint">勾选后点「导入选中」。已导入的会被覆盖（覆盖前会再问一次）；不能代理协议的会标出原因、不能勾选。</p>`,
     foot: `<span class="faint" id="dshPicked">已选 0</span>
            <span class="spacer"></span>
            <button class="btn ghost" onclick="closeModal()">取消</button>
@@ -3657,32 +3699,47 @@ function openDshPicker() {
     dshFilter = b.dataset.f;
     $$('#dshSeg button').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
     renderDshRows();
-  loadDshCatalog();
   }));
-  renderDshRows();
+  loadDshCatalog();
 }
 function renderDshRows() {
   const tb = $('#dshRows'); if (!tb) return;
   const q = (($('#dshSearch') || {}).value || '').trim().toLowerCase();
   const rows = DSH_PROVIDERS.filter(p => {
-    if (q && !p.id.toLowerCase().includes(q) && !p.apis.toLowerCase().includes(q)) return false;
+    const hay = [p.id, p.label, p.apis, p.reason].join(' ').toLowerCase();
+    if (q && !hay.includes(q)) return false;
     if (dshFilter === 'new') return !p.imported;
     if (dshFilter === 'imported') return !!p.imported;
     return true;
   });
-  tb.innerHTML = rows.length ? rows.map(p => `<tr>
-      <td class="center"><input type="checkbox" data-dsh="${p.id}" ${dshPicked.has(p.id) ? 'checked' : ''}
-        ${p.needsUserConfig ? 'disabled' : ''} onchange="dshToggle('${p.id}', this.checked)"></td>
-      <td><div class="cell-stack"><span class="t mono">${p.id}</span>${p.needs ? `<span class="s">需要参数：${p.needs}</span>` : ''}</div></td>
-      <td class="num mono">${p.models}</td>
-      <td class="mono faint">${p.apis}</td>
-      <td>${p.needsUserConfig ? '<span class="badge warn sm">需在实例里登录</span>'
-            : p.imported ? '<span class="badge ok sm">已导入</span>' : '<span class="badge outline sm">未导入</span>'}</td>
-    </tr>`).join('') : '<tr><td colspan="5" class="muted" style="padding:18px 16px">没有匹配的 provider</td></tr>';
+  tb.innerHTML = rows.length ? rows.map(p => {
+    const blocked = !!p.needsUserConfig || p.supported === false;
+    const modelTxt = (p.usable_models != null && p.models)
+      ? (p.usable_models === p.models ? String(p.models) : `${p.usable_models}/${p.models}`)
+      : String(p.models || '—');
+    const status = p.needsUserConfig ? '<span class="badge warn sm">需在实例里登录</span>'
+      : p.supported === false ? '<span class="badge warn sm">需在实例内配置</span>'
+      : p.imported ? '<span class="badge ok sm">已导入</span>'
+      : '<span class="badge outline sm">未导入</span>';
+    const extra = p.needs ? `<span class="s">需要额外参数：${dshEsc(p.needs)}</span>` : '';
+    const reason = p.reason ? `<span class="s" style="white-space:normal">${dshEsc(p.reason)}</span>` : '';
+    return `<tr>
+      <td class="center"><input type="checkbox" data-dsh="${dshEsc(p.id)}" ${dshPicked.has(p.id) ? 'checked' : ''}
+        ${blocked ? 'disabled' : ''} onchange="dshToggle('${dshEsc(p.id)}', this.checked)"></td>
+      <td><div class="cell-stack"><span class="t mono">${dshEsc(p.id)}</span>${extra}${reason}</div></td>
+      <td class="num mono">${dshEsc(modelTxt)}</td>
+      <td class="mono faint">${dshEsc(p.apis || '—')}</td>
+      <td>${status}</td>
+    </tr>`;
+  }).join('') : '<tr><td colspan="5" class="muted" style="padding:18px 16px">没有匹配的 provider</td></tr>';
   const el = $('#dshCount'); if (el) el.textContent = rows.length + ' / ' + DSH_PROVIDERS.length + ' 个';
   dshSyncPicked();
 }
-function dshToggle(id, on) { on ? dshPicked.add(id) : dshPicked.delete(id); dshSyncPicked(); }
+function dshToggle(id, on) {
+  const p = DSH_PROVIDERS.find(x => x.id === id) || {};
+  if (p.needsUserConfig || p.supported === false) { dshPicked.delete(id); return; }
+  on ? dshPicked.add(id) : dshPicked.delete(id); dshSyncPicked();
+}
 function dshSelectAll(on) {
   $$('#dshRows input[data-dsh]').forEach(cb => { if (!cb.disabled) { cb.checked = on; on ? dshPicked.add(cb.dataset.dsh) : dshPicked.delete(cb.dataset.dsh); } });
   dshSyncPicked();
@@ -4994,12 +5051,13 @@ function wireDoctorBadge(summary) {
       const hit = (d.packages || []).find(p => p.id === (row.provider || ''));
       if (hit) pkg = Object.assign({}, pkg, hit);
     } catch (e) { /* 用缓存兜底 */ }
-    const extras = (pkg.optional_params || []).slice();
+    const extras = (pkg.declared_params || pkg.optional_params || []).slice();
+    const missing = (pkg.optional_params || []).slice();
     const urlField = `<label class="field"><span class="label">base URL（可选，留空用默认）</span>`
       + `<input class="input mono" id="pkBase" placeholder="${esc(pkg.base_url || 'https://…')}">`
       + `<span class="hint">一般不用改；需要自定义端点时才填。</span></label>`;
     const extraFields = extras.length
-      ? `<div class="faint" style="font-size:12px;margin:6px 0">这个 provider 还支持下面这些（都可以留空；不填调用时会提示）：</div>`
+      ? `<div class="faint" style="font-size:12px;margin:6px 0">这个 provider 的可选字段（已填的会带出当前值；${missing.length ? '还缺：' + esc(missing.join('、')) : '都已填好，可修改'}）：</div>`
         + extras.map(k => {
             const cur = (pkg.params || {})[k]
               || (/^(account|gateway)_id$/.test(k)
@@ -5062,9 +5120,11 @@ function wireDoctorBadge(summary) {
         <td class="mono faint">${esc((p.apis || []).join(', '))}</td>
         <td class="num mono">${esc(p.models)}</td>
         <td class="mono faint">${esc(p.default_model || '—')}</td>
-        <td class="dim">${(p.optional_params || p.needs_params || []).length
-          ? `<span class="badge warn sm" title="可留空保存；调用时若仍缺会给出中文提示">缺 ${esc((p.optional_params || p.needs_params).join('、'))}</span>`
-          : '—'}</td>
+        <td class="dim">${p.supported === false
+          ? `<span class="badge warn sm" title="${esc(p.unsupported_reason || '平台不代理这个协议，请在实例内配置')}">需在实例内配置</span>`
+          : (p.optional_params || p.needs_params || []).length
+            ? `<span class="badge warn sm" title="填了才能调用；可留空保存，调用时会给出中文提示">缺 ${esc((p.optional_params || p.needs_params).join('、'))}</span>`
+            : '—'}</td>
         <td>${p.supported === false
           ? '<span class="badge warn" title="平台只代理 openai-completions / openai-responses / anthropic-messages">协议不支持</span>'
           : (p.disabled
@@ -6242,7 +6302,7 @@ function wireDoctorBadge(summary) {
     let pkgs = [];
     try {
       const d = await api('packages');
-      pkgs = (d.packages || []).filter(p => !p.disabled);
+      pkgs = (d.packages || []).filter(p => !p.disabled && p.supported !== false);
     } catch (e) { pkgs = []; }
     openModal({
       title: '创建套餐',
@@ -6269,7 +6329,8 @@ function wireDoctorBadge(summary) {
         const d = await api('packages');
         pkg = (d.packages || []).find(p => p.id === pid) || {};
       } catch (e) { pkg = {}; }
-      const extras = pkg.optional_params || [];
+      const extras = pkg.declared_params || pkg.optional_params || [];
+      const missing = pkg.optional_params || [];
       const host = document.getElementById('npExtras');
       if (host) {
         host.innerHTML = `<details><summary class="faint" style="cursor:pointer;font-size:12px">`
@@ -6278,9 +6339,11 @@ function wireDoctorBadge(summary) {
           + `<label class="field" style="min-width:260px"><span class="label">base URL（可留空）</span>`
           + `<input class="input mono" id="npBase" placeholder="${esc(pkg.base_url || '')}"></label>`
           + extras.map(k => `<label class="field" style="min-width:200px"><span class="label">${esc(k)}（可留空）</span>`
-              + `<input class="input mono" id="npEx_${esc(k)}" placeholder="可留空"></label>`).join('')
+              + `<input class="input mono" id="npEx_${esc(k)}" value="${esc((pkg.params || {})[k] || '')}" placeholder="可留空"></label>`).join('')
           + `</div>`
-          + (extras.length ? `<span class="hint" style="font-size:11.5px">${esc(pid)} 需要 ${esc(extras.join('、'))} 才能真正调用；留空也能先建，调用时会用中文提示补齐。</span>` : '')
+          + (extras.length ? `<span class="hint" style="font-size:11.5px">${missing.length
+              ? `${esc(pid)} 还需要 ${esc(missing.join('、'))} 才能真正调用；留空也能先建，调用时会用中文提示补齐。`
+              : `${esc(pid)} 的高级字段已填好，可修改。`}</span>` : '')
           + `</details>`;
       }
     };

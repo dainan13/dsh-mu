@@ -3,6 +3,36 @@
      不要写机器名/IP/客户信息/验证数字/日志路径。
      判断方法：这句话换成任何一台机器还成立吗？不成立就不写在这里。 -->
 
+## 1.9.374（provider 审计：只有 Cloudflare 真正需要额外参数；修端点与误报）
+
+- 审计 DSH 目录里的 provider（按平台可代理的三种协议）：
+  · 只有 `cloudflare-workers-ai`（`account_id`）与 `cloudflare-ai-gateway`
+    （`account_id` + `gateway_id`）真正需要额外参数；其余可代理 provider 只填 key 即可用
+  · `amazon-bedrock` / `azure(-openai-responses)` / `google-vertex` / `openai-codex`
+    等协议不由平台代理：导入时直接拒绝并给出与原版一致的凭据说明（AWS 凭证 + region、
+    Azure resource、GCP 服务账号、ChatGPT OAuth 等）；后台不再显示“缺 region”之类的
+    误导提示，也不能用它们建套餐
+  · `google` / `mistral` / `radius` 同样说明“只需 key 但协议不兼容，请在实例内配置”
+- 修“填过参数仍永远显示需要额外参数”：
+  · `/api/packages` 之前把 `declared_params` 并进 `optional_params`，填过也显示“缺”；
+    现在 `optional_params` = 仍缺的字段、`declared_params` = 可编辑字段，表格只看仍缺
+  · provider 表单（套餐凭证、创建套餐）用 `declared_params` 回填当前值；填好后提示
+    改为“已填好”，不再反复催“需要额外参数”
+- 修模型端点与参数替换：
+  · 导入时保留模型级 `baseUrl`（Cloudflare AI Gateway 的 `/anthropic` `/compat` `/openai`、
+    Fireworks `/v1`、OpenRouter anthropic `/api`）；目录里的大写占位符
+    （`{CLOUDFLARE_ACCOUNT_ID}`）规范化为 `account_id` / `gateway_id`
+  · provider / 模型保留 `url_template`，改参数后重新解析到 `base_url`；模型只保留平台
+    可代理的三种协议（opencode 里的 google-generative-ai 模型不再导入）
+  · `sync` 幂等修正已导入 provider 的模型端点（Cloudflare 全发到根路径、Fireworks 缺
+    `/v1`、OpenRouter anthropic 多 `/v1`）
+  · 重新导入 / 批量导入保留已填的 `params`（Cloudflare 的 account_id / gateway_id 不会被清空）
+- 后台：补回“从 DSH 目录添加”的列表加载与状态（模型数/协议/需要参数/不能代理原因，
+  不可代理的禁选）；“一键导入全部可托管”真正调用 `/api/provider-import-all` 并显示结果；
+  建套餐只列已启用且协议受支持的 provider
+- docs/11 §1.5 改写为审计结论与参数语义；docs/26 阶段 0 的 C 标记完成
+- VERSION/APKBUILD = 1.9.374
+
 ## 1.9.373（改进：扩展更新时实例插件与 profile / lock 一并收敛）
 
 - 扩展升级 / `dsh-muctl ext reload` 本来就会把新插件推给所有实例（jail 型走

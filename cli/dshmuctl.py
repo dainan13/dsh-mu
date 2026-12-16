@@ -2098,6 +2098,9 @@ def sync_all(st: dict):
         for _pid in migrate_provider_declared():
             info(f"provider {_pid}: 记录可编辑的高级字段")
     with contextlib.suppress(Exception):
+        for _pid in migrate_provider_endpoints():
+            info(f"provider {_pid}: 模型端点按目录修正（url_template）")
+    with contextlib.suppress(Exception):
         for _name in migrate_instance_default_limits(st):
             info(f"instance {_name}: 抬到新默认限额（2 核 / 2G / 1.8G 软限）")
         for _pid in fill_provider_model_limits():
@@ -9717,6 +9720,34 @@ PROVIDER_URL_TEMPLATES = {
     "cloudflare-workers-ai":
         ("https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1", ["account_id"]),
 }
+# The harness catalog spells some URL slots env-style ({CLOUDFLARE_ACCOUNT_ID}),
+# while our editable fields are lowercase (account_id). Normalise before resolving,
+# or a filled value never reaches endpoint or is never reported as missing.
+PROVIDER_SLOT_ALIASES = {
+    "CLOUDFLARE_ACCOUNT_ID": "account_id",
+    "CLOUDFLARE_GATEWAY_ID": "gateway_id",
+}
+
+# Why a provider cannot be proxied by the platform, in the same terms the stock
+# harness uses for its own credentials (Bedrock = AWS creds + region, etc.).
+PROVIDER_UNSUPPORTED_NOTES = {
+    "amazon-bedrock": "需要 AWS 凭证（Access Key/Secret）和 region；平台不代理 "
+                      "bedrock-converse-stream 协议，请在实例内按原版 DSH 配置",
+    "azure": "需要 Azure 资源名（resource）与 API key；平台不代理 azure-openai-responses "
+             "协议，请在实例内按原版 DSH 配置",
+    "azure-openai-responses": "需要 Azure 资源名（resource）与 API key；平台不代理 "
+                              "azure-openai-responses 协议，请在实例内按原版 DSH 配置",
+    "google-vertex": "需要 GCP 项目/位置（location）与服务账号凭证；平台不代理 "
+                     "google-vertex 协议，请在实例内按原版 DSH 配置",
+    "openai-codex": "需要 ChatGPT 账号的 OAuth 登录；平台不代理 openai-codex-responses "
+                    "协议，请在实例内登录配置",
+    "google": "只需要 Google API key，但平台不代理 google-generative-ai 协议，"
+              "请在实例内按原版 DSH 配置",
+    "mistral": "只需要 Mistral API key，但平台不代理 mistral-conversations 协议，"
+               "请在实例内按原版 DSH 配置",
+    "radius": "平台不代理 pi-messages 协议，请在实例内按原版 DSH 配置",
+}
+
 # 协议不被平台代理的 provider（google-vertex / bedrock / azure / google / mistral /
 # openai-codex / radius）：不提供填参框，导入时直接拒绝并说明原因 ✓
 # 每个 provider 的"声明式"可选字段：填好之后仍然要能改 ✗
@@ -9753,6 +9784,13 @@ PROVIDER_PROTOCOL_BASES = {
     "opencode-go": {"anthropic-messages": "https://opencode.ai/inference/go/anthropic"},
     "opencode": {"openai-completions": "https://opencode.ai/inference/v1",
                  "openai-responses": "https://opencode.ai/inference/v1"},
+    # Cloudflare AI Gateway serves the three protocols on different path prefixes.
+    # Using the provider-level base for all of them sent Anthropic models to the root.
+    "cloudflare-ai-gateway": {
+        "anthropic-messages": "https://gateway.ai.cloudflare.com/v1/{account_id}/{gateway_id}/anthropic",
+        "openai-completions": "https://gateway.ai.cloudflare.com/v1/{account_id}/{gateway_id}/compat",
+        "openai-responses": "https://gateway.ai.cloudflare.com/v1/{account_id}/{gateway_id}/openai",
+    },
 }
 
 # Only these truly cannot be proxied: their credential is an OAuth session, not a key.
@@ -9793,29 +9831,76 @@ def _runtime_provider_ids() -> list[str]:
 
 
 def dsh_provider_catalog(force: bool = False) -> list[dict]:
-    """The provider directory the harness ships, plus our managed/user split.
+    """The provider directory the harness ships, plus platform/import facts.
 
-    Read from the installed runtime so the admin list cannot drift from DSH; the small
-    cache keeps the page fast and survives a runtime that cannot be queried right now.
+    Rows tell the admin import picker which providers are actually proxyable, which
+    need extra URL parameters (only Cloudflare among supported providers) and why a
+    provider cannot be proxied (Bedrock/Vertex/Azure/Codex and other protocols), in the
+    same terms the stock harness uses. Cached under a shape check so pre-audit caches
+    (without apis/supported/needs) are rebuilt.
     """
     cached = None
     if not force:
         with contextlib.suppress(ValueError):
             cached = json.loads(read_text(PROVIDERS_CACHE) or "null")
-    if isinstance(cached, list) and cached:
+    if (isinstance(cached, list) and cached
+            and all(isinstance(r, dict) and "supported" in r and "apis" in r
+                    and "needs" in r for r in cached)):
         return cached
+    imported: set[str] = set()
+    with contextlib.suppress(Exception):
+        imported = set(list_provider_packages().keys())
+    cat = dsh_catalog()
+    if cat:
+        known = dsh_provider_base_urls()
+        rows: list[dict] = []
+        for pid, row in sorted(cat.items()):
+            row = row if isinstance(row, dict) else {}
+            models = row.get("models") or []
+            supported, apis = provider_protocol_support(models)
+            usable = [m for m in models if str(m.get("api") or "") in LLM_PATCH_APIS]
+            needs: list[str] = []
+            reason = ""
+            if pid in PROVIDER_NEEDS_USER:
+                reason = provider_unsupported_note(pid, apis)
+            elif not supported:
+                reason = provider_unsupported_note(pid, apis)
+            else:
+                needs = provider_required_params(pid, models,
+                                                 provider_base_template(pid, row, known))
+            rows.append({
+                "id": pid,
+                "label": pid,
+                "managed": pid not in PROVIDER_NEEDS_USER,
+                "needsUserConfig": pid in PROVIDER_NEEDS_USER,
+                "supported": supported and pid not in PROVIDER_NEEDS_USER,
+                "needs": "、".join(needs),
+                "apis": ", ".join(apis),
+                "models": len(models),
+                "usable_models": len(usable),
+                "imported": pid in imported,
+                "reason": reason,
+            })
+        with contextlib.suppress(OSError):
+            os.makedirs(VAR, exist_ok=True)
+            atomic_write(PROVIDERS_CACHE, json.dumps(rows, indent=1) + "\n", mode=0o644)
+        return rows
     ids = _runtime_provider_ids()
     if not ids:
         # Last resort: keep whatever we cached before, else an empty list.
         return cached if isinstance(cached, list) else []
-    catalog = [{"id": pid,
-                "label": pid,
-                "managed": pid not in PROVIDER_NEEDS_USER,
-                "needsUserConfig": pid in PROVIDER_NEEDS_USER} for pid in sorted(ids)]
+    rows = [{"id": pid, "label": pid,
+             "managed": pid not in PROVIDER_NEEDS_USER,
+             "needsUserConfig": pid in PROVIDER_NEEDS_USER,
+             "supported": pid not in PROVIDER_NEEDS_USER,
+             "needs": "", "apis": "", "models": 0, "usable_models": 0,
+             "imported": pid in imported,
+             "reason": provider_unsupported_note(pid) if pid in PROVIDER_NEEDS_USER else ""}
+            for pid in sorted(ids)]
     with contextlib.suppress(OSError):
         os.makedirs(VAR, exist_ok=True)
-        atomic_write(PROVIDERS_CACHE, json.dumps(catalog, indent=1) + "\n", mode=0o644)
-    return catalog
+        atomic_write(PROVIDERS_CACHE, json.dumps(rows, indent=1) + "\n", mode=0o644)
+    return rows
 
 
 MODELS_LOCK_PREFIX = "平台托管 · "
@@ -9885,16 +9970,167 @@ def dsh_provider_base_urls() -> dict[str, str]:
     return out
 
 
+def provider_slot_name(slot: str) -> str:
+    """Canonical editable field name for a URL placeholder."""
+    name = str(slot or "")
+    return PROVIDER_SLOT_ALIASES.get(name, name.lower())
+
+
+def normalize_provider_url(template: str) -> str:
+    """Rewrite env-style catalog slots ({CLOUDFLARE_ACCOUNT_ID}) to field names."""
+    text = str(template or "")
+    for raw, name in PROVIDER_SLOT_ALIASES.items():
+        text = text.replace("{" + raw + "}", "{" + name + "}")
+    return text
+
+
 def resolve_base_url(template: str, params: dict | None) -> str:
     """Substitute `{region}` / `{account_id}` style slots from a provider's params."""
-    text = str(template or "")
+    text = normalize_provider_url(template)
     for name, value in (params or {}).items():
         text = text.replace("{" + str(name) + "}", str(value))
     return text
 
 
 def unresolved_slots(template: str) -> list[str]:
-    return sorted(set(re.findall(r"\{([a-z_]+)\}", str(template or ""))))
+    """Every placeholder still in a URL, using the editable field name."""
+    return sorted({provider_slot_name(m)
+                   for m in re.findall(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", str(template or ""))})
+
+
+def provider_missing_params(pkg: dict) -> list[str]:
+    """Fields still missing before this provider's URLs are fully concrete."""
+    params = {str(k): str(v) for k, v in (pkg.get("params") or {}).items()
+              if str(v).strip()}
+    slots = set(pkg.get("optional_params") or []) | set(pkg.get("needs_params") or [])
+    slots |= set(unresolved_slots(pkg.get("base_url") or ""))
+    for m in pkg.get("models") or []:
+        slots |= set(unresolved_slots(m.get("base_url") or ""))
+    return sorted(s for s in slots if s not in params)
+
+
+def provider_required_params(pid: str, models: list[dict] | None = None,
+                             base_url: str = "") -> list[str]:
+    """Parameters a proxyable provider genuinely needs (empty for key-only ones)."""
+    _template, needs = PROVIDER_URL_TEMPLATES.get(pid, ("", []))
+    if needs:
+        return list(needs)
+    slots = set(unresolved_slots(base_url))
+    for m in models or []:
+        slots |= set(unresolved_slots(
+            m.get("baseUrl") or m.get("baseURL") or m.get("base_url") or ""))
+    return sorted(slots)
+
+
+def provider_unsupported_note(pid: str, apis: list[str] | None = None) -> str:
+    """One-line explanation matching what the stock harness itself requires."""
+    note = PROVIDER_UNSUPPORTED_NOTES.get(pid)
+    if note:
+        return note
+    if pid in PROVIDER_NEEDS_USER:
+        return "需要账号 OAuth 登录；平台不能代填，请在实例内登录配置"
+    proto = "、".join(sorted(set(apis or []))) or "未知"
+    return (f"平台不代理 {proto} 协议（只代理 openai-completions / openai-responses / "
+            "anthropic-messages）；请在实例内按原版 DSH 配置")
+
+
+def provider_base_template(pid: str, row: dict | None = None,
+                           known: dict[str, str] | None = None) -> str:
+    """Canonical base-URL template for a provider (before param substitution)."""
+    template, _needs = PROVIDER_URL_TEMPLATES.get(pid, ("", []))
+    if template:
+        return template
+    base = (known or {}).get(pid, "")
+    if not base and row:
+        base = str(row.get("baseURL") or row.get("base_url") or "")
+    if not base:
+        base = PROVIDER_KNOWN_ENDPOINTS.get(pid, "")
+    return normalize_provider_url(base)
+
+
+def provider_url_related(url: str, base: str) -> bool:
+    """True when url is the same origin as base and one path prefixes the other.
+
+    Protects against a stale catalog snapshot pointing a model at a different host
+    (e.g. an older domain) than the runtime's provider-level defaultBaseURL.
+    """
+    from urllib.parse import urlsplit
+    try:
+        a, b = urlsplit(str(url)), urlsplit(str(base))
+    except ValueError:
+        return False
+    if not a.scheme or not a.netloc or (a.scheme, a.netloc) != (b.scheme, b.netloc):
+        return False
+    pa, pb = a.path.rstrip("/"), b.path.rstrip("/")
+    return pa == pb or pa.startswith(pb + "/") or pb.startswith(pa + "/")
+
+
+def provider_model_base_template(pid: str, model: dict, row: dict | None,
+                                 base_template: str) -> str:
+    """Model-specific base URL template (protocol paths, e.g. Cloudflare gateway)."""
+    api = str(model.get("api") or "")
+    proto_bases = PROVIDER_PROTOCOL_BASES.get(pid) or {}
+    if api in proto_bases:
+        return normalize_provider_url(proto_bases[api])
+    # OpenCode's catalog snapshot carries stale /zen paths; the platform's own
+    # /inference endpoints were verified against the live service — never replace them
+    # with the catalog's model-level URLs.
+    if pid.startswith("opencode"):
+        return base_template
+    model_url = model.get("baseUrl") or model.get("baseURL") or model.get("base_url")
+    if model_url:
+        mu = normalize_provider_url(str(model_url))
+        if provider_url_related(mu, base_template):
+            return mu
+    return base_template
+
+
+def provider_clean_model_url(url: str, api: str, origin: str = "dsh") -> str:
+    """Keep only the URL prefix the platform's adapters append their path to."""
+    u = normalize_provider_url(url).rstrip("/")
+    tails = {
+        "anthropic-messages": ("/v1/messages", "/v1"),
+        "openai-completions": ("/chat/completions",),
+        "openai-responses": ("/responses",),
+    }.get(api, ())
+    for tail in tails:
+        if u.endswith(tail):
+            return u[:-len(tail)].rstrip("/")
+    return u
+
+
+def apply_provider_params(pkg: dict, params: dict | None = None,
+                          base_url_override: str = "") -> list[str]:
+    """Merge params, resolve stored URL templates, and record what is still missing.
+
+    URL templates are kept in `url_template` so editing a value later (e.g. fixing a
+    Cloudflare account id) resolves the new value instead of leaving the old one baked
+    into `base_url`. Returns the still-missing field names.
+    """
+    merged = dict(pkg.get("params") or {})
+    merged.update({str(k): str(v) for k, v in (params or {}).items()
+                   if str(v).strip()})
+    if merged:
+        pkg["params"] = merged
+    if base_url_override:
+        pkg["url_template"] = normalize_provider_url(base_url_override)
+        pkg["base_url"] = base_url_override
+    else:
+        template = normalize_provider_url(pkg.get("url_template") or pkg.get("base_url") or "")
+        if template:
+            pkg["url_template"] = template
+            pkg["base_url"] = resolve_base_url(template, merged)
+    for m in pkg.get("models") or []:
+        mt = m.get("url_template")
+        if mt:
+            m["base_url"] = resolve_base_url(mt, merged)
+    missing = provider_missing_params(pkg)
+    if missing:
+        pkg["optional_params"] = missing
+    else:
+        pkg.pop("optional_params", None)
+    pkg.pop("needs_params", None)
+    return missing
 
 
 PROVIDER_CATALOG_PLATFORM = f"{LIB}/provider-catalog/catalog.json"
@@ -10547,6 +10783,97 @@ def migrate_provider_packages() -> list[str]:
     return changed
 
 
+def migrate_provider_endpoints() -> list[str]:
+    """Repair per-model endpoint templates on already-imported harness providers.
+
+    Older imports ignored the harness catalog's model-level baseUrl (camelCase), so
+    Cloudflare AI Gateway sent every protocol to the gateway root, Fireworks missed
+    its /v1 prefix, and OpenRouter's anthropic models doubled /v1. Rebuild the model
+    URLs from the catalog for proxyable providers (OpenCode keeps the platform's
+    verified /inference mapping) and store url_template so editing a parameter later
+    resolves again. Unsupported-protocol providers are left for reference only.
+    """
+    changed: list[str] = []
+    cat = dsh_catalog()
+    if not cat:
+        return changed
+    folder = provider_dir()
+    entries: list[str] = []
+    with contextlib.suppress(OSError):
+        entries = sorted(os.listdir(folder))
+    for entry in entries:
+        if not entry.endswith(".json"):
+            continue
+        path = f"{folder}/{entry}"
+        with contextlib.suppress(ValueError, OSError):
+            pkg = json.loads(read_text(path) or "{}")
+        if not isinstance(pkg, dict) or str(pkg.get("origin") or "") != "dsh":
+            continue
+        pid = str(pkg.get("id") or entry[:-5])
+        row = cat.get(pid)
+        if not isinstance(row, dict):
+            continue
+        models = pkg.get("models") or []
+        supported, _apis = provider_protocol_support(models)
+        if not supported:
+            continue
+        template = PROVIDER_URL_TEMPLATES.get(pid, ("", []))[0]
+        base_tpl = (template or pkg.get("url_template")
+                    or normalize_provider_url(str(pkg.get("base_url") or "")))
+        base_tpl = base_tpl.rstrip("/")
+        by_id = {str(m.get("id")): m for m in (row.get("models") or []) if m.get("id")}
+        proto_bases = PROVIDER_PROTOCOL_BASES.get(pid) or {}
+        # The provider package can contain model ids the current catalog snapshot no
+        # longer lists; fall back to the catalog's base for that protocol when all its
+        # models agree (e.g. Fireworks' /v1), else leave the model untouched.
+        api_bases: dict[str, str] = {}
+        for cm in row.get("models") or []:
+            api = str(cm.get("api") or "")
+            if api not in LLM_PATCH_APIS:
+                continue
+            t = provider_clean_model_url(
+                provider_model_base_template(pid, cm, row, base_tpl), api)
+            if api not in api_bases:
+                api_bases[api] = t
+            elif api_bases[api] != t:
+                api_bases[api] = ""
+        touched = False
+        if template and pkg.get("url_template") != template:
+            pkg["url_template"] = template
+            touched = True
+        for m in models:
+            api = str(m.get("api") or "")
+            if api not in LLM_PATCH_APIS:
+                continue
+            cm = by_id.get(str(m.get("id") or ""))
+            proto = proto_bases.get(api)
+            if proto:
+                want = provider_clean_model_url(proto, api)
+            elif cm is not None:
+                want = provider_clean_model_url(
+                    provider_model_base_template(pid, cm, row, base_tpl), api)
+            else:
+                want = api_bases.get(api, "")
+            if not want:
+                continue
+            if want.rstrip("/") != base_tpl:
+                if m.get("url_template") != want or m.get("base_url") != want:
+                    m["url_template"] = want
+                    m["base_url"] = want
+                    touched = True
+            elif m.get("url_template") or m.get("base_url"):
+                m.pop("url_template", None)
+                m.pop("base_url", None)
+                touched = True
+        if not touched:
+            continue
+        apply_provider_params(pkg, pkg.get("params") or {})
+        atomic_write(path, json.dumps(pkg, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
+                     mode=0o644)
+        changed.append(pid)
+    return changed
+
+
 def migrate_provider_declared() -> list[str]:
     """给历史 provider 包补 declared_params（界面要能改已填过的字段）"""
     changed = []
@@ -10576,22 +10903,10 @@ def provider_set_params(pid: str, params: dict, base_url: str = "") -> dict:
         die(f"provider not found: {pid}")
     pkg = json.loads(read_text(path) or "{}")
     if base_url:
-        pkg["base_url"] = base_url
         for m in pkg.get("models") or []:
             m.pop("base_url", None)
-    if params:
-        current = dict(pkg.get("params") or {})
-        current.update({k: str(v) for k, v in params.items()})
-        pkg["params"] = current
-        template = str(pkg.get("base_url") or "")
-        resolved = resolve_base_url(template, current)
-        if not unresolved_slots(resolved):
-            pkg["base_url"] = resolved
-    left = [s for s in unresolved_slots(pkg.get("base_url") or "")]
-    if left:
-        pkg["optional_params"] = left
-    else:
-        pkg.pop("optional_params", None)
+            m.pop("url_template", None)
+    left = apply_provider_params(pkg, params, base_url)
     pkg["disabled"] = False
     atomic_write(path, json.dumps(pkg, indent=2, ensure_ascii=False) + "\n", mode=0o644)
     return {"id": pid, "base_url": pkg.get("base_url"), "missing": left}
@@ -10607,9 +10922,6 @@ def provider_import_from_catalog(pid: str, params: dict | None = None) -> tuple[
     pid = str(pid or "").strip()
     if not pid:
         return False, "empty provider id"
-    if pid in PROVIDER_NEEDS_USER:
-        return False, (f"{pid} authenticates with an OAuth session (no API key); "
-                       "it can only be configured inside the instance")
     catalog = dsh_catalog()
     row = catalog.get(pid)
     if not row:
@@ -10618,87 +10930,71 @@ def provider_import_from_catalog(pid: str, params: dict | None = None) -> tuple[
     if not models:
         return False, f"{pid} has no model catalog"
     supported, apis = provider_protocol_support(models)
-    if not supported:
-        return False, (f"平台当前不支持 {pid}：它使用 "
-                       f"{'、'.join(apis) or '未知协议'} 协议，而平台只代理 "
-                       f"{'/'.join(LLM_PATCH_APIS)}。这类 provider 需要在实例内直接配置"
-                       f"（原版 DSH 里可以用，是因为它复用 provider 自带适配器）")
+    if pid in PROVIDER_NEEDS_USER or not supported:
+        return False, f"{pid}: {provider_unsupported_note(pid, apis)}"
     params = {str(k): str(v) for k, v in (params or {}).items() if str(v).strip()}
     if pid == "github-copilot":
         # Copilot authenticates with a short-lived token minted from a GitHub credential,
         # which the platform keeps per plan; the package only records that fact.
         params = {}
-    template, needs = PROVIDER_URL_TEMPLATES.get(pid, ("", []))
-    base_url = (dsh_provider_base_urls().get(pid) or template
-                or PROVIDER_KNOWN_ENDPOINTS.get(pid, ""))
+    usable = [m for m in models
+              if m.get("id") and str(m.get("api") or "") in LLM_PATCH_APIS]
+    if not usable:
+        return False, f"{pid}: 没有可代理协议的模型（{provider_unsupported_note(pid, apis)}）"
+    known = dsh_provider_base_urls()
+    base_url = provider_base_template(pid, row, known)
     if not base_url:
         return False, (f"{pid} has no known endpoint (the harness ships none and we have "
                        f"no preset); import it as JSON with an explicit base_url")
-    api = next((m.get("api") for m in models if m.get("api")), "openai-completions")
+    api = next((m.get("api") for m in usable if m.get("api")), "openai-completions")
     pkg = {
         "schema": "dsh-mu.provider/v1",
         "id": pid,
         "label": pid,
         "base_url": base_url,
+        "url_template": base_url,
         "auth": {"type": "bearer"},
         "api": api,
         "origin": "dsh",
         # 缺槽位**不禁用**：套餐可以保存，真正调用时由 relay 给出中文提示 ✓
         "disabled": False,
-        "models": [{"id": m["id"], "name": m.get("name") or m["id"], "api": m.get("api") or api,
-                    "contextWindow": sane_limits(m.get("contextWindow"), m.get("maxTokens"))[0],
-                    "maxTokens": sane_limits(m.get("contextWindow"), m.get("maxTokens"))[1]}
-                   for m in models if m.get("id")],
+        "models": [],
     }
-    # anthropic-messages adapters append `/v1/messages` themselves; a harness catalog
-    # that already ends its base with `/v1` would then double the segment (404 with an
-    # empty body). Strip it for those models only -- openai-* protocols need the `/v1`.
-    _proto_bases = PROVIDER_PROTOCOL_BASES.get(pid, {})
-    for _m in pkg["models"]:
-        _api = str(_m.get("api") or "")
-        if _api in _proto_bases:
-            _m["base_url"] = _proto_bases[_api]
-            continue
-        _base = str(_m.get("base_url") or pkg.get("base_url") or "").rstrip("/")
-        if _api == "anthropic-messages" and _base.endswith("/v1"):
-            _m["base_url"] = _base[:-3]
-    # Harness catalogs sometimes carry the full endpoint per model. Our schema wants
-    # only the prefix (the adapter appends the protocol path), so strip a known suffix
-    # rather than rejecting the whole provider.
-    _suffixes = ("/v1/messages", "/chat/completions", "/responses", "/v1")
-    for _m in pkg["models"]:
-        _b = str(_m.get("base_url") or "")
-        for _s in _suffixes:
-            if _b.rstrip("/").endswith(_s):
-                _m["base_url"] = _b.rstrip("/")[: -len(_s)]
-                break
-    pkg["models"] = [{k: v for k, v in m.items() if v is not None} for m in pkg["models"]]
+    # Keep only models whose protocol the platform's relay can send. A provider with a
+    # mix (e.g. opencode also lists google-generative-ai) must not offer models that
+    # would poison the plan or never work. Per-model endpoints (Cloudflare gateway's
+    # /anthropic vs /compat vs /openai, OpenRouter's /api for anthropic) are preserved
+    # as templates so they can be re-resolved when the operator edits a parameter.
+    for _m in usable:
+        _api = str(_m.get("api") or api)
+        _cw, _mx = sane_limits(_m.get("contextWindow"), _m.get("maxTokens"))
+        _row = {"id": str(_m["id"]), "name": _m.get("name") or _m["id"],
+                "api": _api, "contextWindow": _cw, "maxTokens": _mx}
+        _tpl = provider_model_base_template(pid, _m, row, base_url)
+        _url = provider_clean_model_url(_tpl, _api)
+        if _url.rstrip("/") != base_url.rstrip("/"):
+            _row["base_url"] = _url
+            _row["url_template"] = _url
+        pkg["models"].append(_row)
     # Harness catalogs label some vision families as text-only, which makes DSH refuse
     # attachments ("MODEL_DOES_NOT_SUPPORT_IMAGES"). Upgrade the families we know take
     # images; leave everything else exactly as the source declared it.
     _vision = auto_provider_vision(pkg)
     if _vision:
         info(f"{pid}: marked image input for {len(_vision)} model(s)")
-    missing = [slot for slot in (needs or unresolved_slots(base_url)) if slot not in params]
-    if params:
-        pkg["params"] = params
-        pkg["base_url"] = resolve_base_url(base_url, params)
-        if not unresolved_slots(pkg["base_url"]):
-            pkg["disabled"] = False
-    declared = PROVIDER_OPTIONAL_FIELDS.get(pid) or list(needs or [])
+    declared = (PROVIDER_OPTIONAL_FIELDS.get(pid)
+                or provider_required_params(pid, usable, base_url))
     if declared:
-        pkg["declared_params"] = declared
-    if missing:
-        # 语义变了：不是"必须填才能启用"，而是"调用前需要补，可留空保存" ✓
-        pkg["optional_params"] = missing
-        pkg.pop("needs_params", None)
+        pkg["declared_params"] = list(declared)
     if pid == "github-copilot":
         # No apiKeyEnv: the credential is the short-lived token the relay mints from the
         # plan's GitHub credential (plan-level `.gh`), so the package only records that.
         pkg.pop("api_key_env", None)
-        pkg["base_url"] = "https://api.individual.githubcopilot.com"
+        pkg["base_url"] = pkg["url_template"] = "https://api.individual.githubcopilot.com"
         for _m in pkg["models"]:
+            _m.pop("url_template", None)
             _m["base_url"] = pkg["base_url"]
+    apply_provider_params(pkg, params)
     pkg["default_model"] = str(pkg["models"][0]["id"])
     path = f"{PROVIDERS_DIR}/{pid}.json"
     os.makedirs(PROVIDERS_DIR, exist_ok=True)
@@ -15915,6 +16211,10 @@ def validate_provider_package(doc) -> tuple[dict, list[str]]:
     base_url = str(doc.get("base_url") or doc.get("baseURL") or "").strip()
     if not base_url.startswith(("http://", "https://")):
         problems.append("base_url must be an http(s) URL")
+    url_template = normalize_provider_url(
+        str(doc.get("url_template") or "").strip())
+    if url_template and not url_template.startswith(("http://", "https://")):
+        problems.append("url_template must be an http(s) URL")
     # Provenance and availability. Providers imported from the harness directory are
     # platform-owned: they can be disabled but never deleted, so a user cannot remove a
     # row the administrator relies on.
@@ -15952,6 +16252,12 @@ def validate_provider_package(doc) -> tuple[dict, list[str]]:
             row = {"id": mid, "api": str(item.get("api") or api).strip(),
                    "base_url": str(item.get("base_url") or item.get("baseURL")
                                    or base_url).strip()}
+            if item.get("url_template"):
+                row_tpl = normalize_provider_url(str(item["url_template"]).strip())
+                if row_tpl.startswith(("http://", "https://")):
+                    row["url_template"] = row_tpl
+                else:
+                    problems.append(f"models[{i}].url_template must be an http(s) URL")
             if not re.fullmatch(r"[a-z][a-z0-9-]{1,40}", row["api"]):
                 problems.append(f"models[{i}].api must be a lowercase protocol name")
             _tail = {"anthropic-messages": ("/v1", "/v1/messages"),
@@ -16040,6 +16346,8 @@ def validate_provider_package(doc) -> tuple[dict, list[str]]:
                   "headers": {str(k): str(v) for k, v in headers.items()},
                   "base_url": base_url, "api": api, "default_model": default_model,
                   "models": models, "origin": origin, "disabled": disabled}
+    if url_template and url_template.startswith(("http://", "https://")):
+        normalised["url_template"] = url_template
     if params:
         normalised["params"] = params
     if needs:
@@ -18462,25 +18770,14 @@ def set_provider_disabled(pid: str, disabled: bool, params: dict | None = None) 
     pkg = load_provider_package(pid)
     if not pkg:
         raise FileNotFoundError(f"no such provider: {pid}")
-    if params:
-        merged = dict(pkg.get("params") or {})
-        merged.update({str(k): str(v) for k, v in params.items() if str(v).strip()})
-        pkg["params"] = merged
-        pkg["base_url"] = resolve_base_url(
-            dsh_provider_base_urls().get(pid) or pkg.get("base_url") or "", merged) \
-            or pkg.get("base_url") or ""
-        left = unresolved_slots(pkg["base_url"])
-        if left:
-            pkg["needs_params"] = left
-        else:
-            pkg.pop("needs_params", None)
-    # The guard belongs on *enabling*: a provider whose base_url still has {placeholders}
+    left = (apply_provider_params(pkg, params) if params
+            else provider_missing_params(pkg))
+    # The guard belongs on *enabling*: a provider whose URL still has {placeholders}
     # cannot be rendered, so it must not be turned on. It used to test `disabled`, which
     # refused to turn things OFF instead -- and left parameter-less providers enabled.
-    needs = pkg.get("needs_params") or unresolved_slots(pkg.get("base_url") or "")
-    if (not bool(disabled)) and needs:
+    if (not bool(disabled)) and left:
         raise ValueError("fill in the endpoint parameters first ("
-                         + ", ".join(needs)
+                         + ", ".join(left)
                          + ")")
     pkg["disabled"] = bool(disabled)
     save_provider_package(pkg)

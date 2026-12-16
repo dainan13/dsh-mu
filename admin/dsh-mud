@@ -1436,19 +1436,21 @@ class Handler(BaseHTTPRequestHandler):
         if name == "package_list":
             rows = []
             for pid, pkg in sorted(mu.list_provider_packages().items()):
+                supported, protocols = mu.provider_protocol_support(pkg.get("models") or [])
                 rows.append({"id": pid, "label": pkg.get("label") or pid,
                              "origin": pkg.get("origin") or "custom",
                              "disabled": bool(pkg.get("disabled")),
-                             "optional_params": msorted(set(
+                             # Optional fields that are STILL MISSING, not the editable
+                             # fields that are already filled. declared_params is what
+                             # forms offer so a filled value can be corrected.
+                             "optional_params": msorted(mu.provider_missing_params(pkg)),
+                             "declared_params": msorted(set(
                                  (pkg.get("declared_params") or [])
-                                 + mu.unresolved_slots(pkg.get("base_url") or "")
                                  + (pkg.get("optional_params") or []))),
-                             "optional_params": msorted(set(
-                                 (pkg.get("declared_params") or [])
-                                 + mu.unresolved_slots(pkg.get("base_url") or "")
-                                 + (pkg.get("optional_params") or []))),
-                             "supported": mu.provider_protocol_support(pkg.get("models") or [])[0],
-                             "protocols": mu.provider_protocol_support(pkg.get("models") or [])[1],
+                             "supported": supported,
+                             "protocols": protocols,
+                             "unsupported_reason": ("" if supported
+                                                    else mu.provider_unsupported_note(pid, protocols)),
                              "params": pkg.get("params") or {},
                              "base_url": pkg.get("base_url"),
                              "models": len(pkg.get("models") or []),
@@ -1555,17 +1557,17 @@ class Handler(BaseHTTPRequestHandler):
                 return 404, {"error": "no such package", "id": groups[0]}
             except ValueError as exc:
                 return 400, {"error": str(exc), "id": groups[0]}
+            supported, protocols = mu.provider_protocol_support(pkg.get("models") or [])
             return 200, {"package": {"id": pkg["id"], "disabled": bool(pkg.get("disabled")),
-                                     "optional_params": msorted(set(
-                                 (pkg.get("declared_params") or [])
-                                 + mu.unresolved_slots(pkg.get("base_url") or "")
-                                 + (pkg.get("optional_params") or []))),
-                             "optional_params": msorted(set(
-                                 (pkg.get("declared_params") or [])
-                                 + mu.unresolved_slots(pkg.get("base_url") or "")
-                                 + (pkg.get("optional_params") or []))),
-                             "supported": mu.provider_protocol_support(pkg.get("models") or [])[0],
-                             "protocols": mu.provider_protocol_support(pkg.get("models") or [])[1],
+                                     "optional_params": msorted(mu.provider_missing_params(pkg)),
+                                     "declared_params": msorted(set(
+                                         (pkg.get("declared_params") or [])
+                                         + (pkg.get("optional_params") or []))),
+                                     "supported": supported,
+                                     "protocols": protocols,
+                                     "unsupported_reason": ("" if supported
+                                                            else mu.provider_unsupported_note(
+                                                                pkg["id"], protocols)),
                                      "base_url": pkg.get("base_url")}}
         if name == "me_debug_fail":
             actor_user = str(self.headers.get("X-DSH-MU-User") or "").strip()
@@ -1833,7 +1835,14 @@ class Handler(BaseHTTPRequestHandler):
                 pid = str(row.get("id") or "")
                 if not pid or pid in mu.PROVIDER_NEEDS_USER:
                     continue
-                ok, res = mu.provider_import_from_catalog(pid, params)
+                # Re-import must not wipe already-filled endpoint params
+                # (Cloudflare account/gateway id) when the operator refreshes
+                # the provider catalog.
+                p = params
+                if p is None:
+                    with contextlib.suppress(Exception):
+                        p = (mu.load_provider_package(pid) or {}).get("params") or None
+                ok, res = mu.provider_import_from_catalog(pid, p)
                 (done if ok else failed).append(pid if ok else f"{pid}: {res}")
             return 200, {"imported": done, "failed": failed}
         if name == "provider_import":
@@ -1842,7 +1851,11 @@ class Handler(BaseHTTPRequestHandler):
             done, failed = [], []
             params = payload.get("params") if isinstance(payload.get("params"), dict) else None
             for pid in ids:
-                ok, res = mu.provider_import_from_catalog(str(pid), params)
+                p = params
+                if p is None:
+                    with contextlib.suppress(Exception):
+                        p = (mu.load_provider_package(str(pid)) or {}).get("params") or None
+                ok, res = mu.provider_import_from_catalog(str(pid), p)
                 (done if ok else failed).append(pid if ok else f"{pid}: {res}")
             return 200, {"imported": done, "failed": failed}
         if name in ("ext_get", "ext_action"):
