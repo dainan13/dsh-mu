@@ -151,6 +151,9 @@ jobs:
                 echo "::error::apk-tools 3 is required (no mkpkg in this image)"; exit 1; }
               sh packaging/make-apk.sh --version "$V"
             '
+          # The Docker build runs as root and creates dist/ root-owned; the next
+          # native step (dpkg-deb) runs as the runner user and must be able to write.
+          sudo chown -R "$(id -u):$(id -g)" dist
 
       # Stronger than inspecting the archive: actually install it, in a clean image,
       # exactly the way a user would. This catches missing deps and post-install bugs.
@@ -175,6 +178,8 @@ jobs:
       - name: Build the .deb
         run: |
           set -eu
+          mkdir -p dist
+          sudo chown -R "$(id -u):$(id -g)" dist
           sh packaging/make-deb.sh --version "${{ steps.v.outputs.version }}"
 
       - name: Install it in a clean Debian 13 (the real user path)
