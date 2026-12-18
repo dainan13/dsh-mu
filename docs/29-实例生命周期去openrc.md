@@ -2,6 +2,9 @@
 
 > 目标：实例的启动、停止、状态、崩溃拉起、开机恢复**只由一个所有者负责**（平台），
 > 不再让 openrc 记账参与。解决"进程在跑、openrc 说 stopped"这类长期分叉。
+>
+> Debian 13（1.9.376）：宿主没有 OpenRC，实例/扩展强制走平台直管；开机恢复改由
+> systemd 的 `dsh-mu-instances.service` 触发（见 docs/31）。Alpine 仍沿用 OpenRC 兼容路径。
 
 ## 0. 决策记录（2026-11-27 确认）
 

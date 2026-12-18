@@ -3,6 +3,33 @@
      不要写机器名/IP/客户信息/验证数字/日志路径。
      判断方法：这句话换成任何一台机器还成立吗？不成立就不写在这里。 -->
 
+## 1.9.376（Debian 13 宿主支持：.deb 包 + systemd 服务）
+
+- 新增 Debian 宿主发布：`packaging/make-deb.sh` 生成
+  `dsh-mu_<version>-0_all.deb`（`packaging/debian/{postinst,prerm,postrm}`），
+  控制面、网关片段、插件、provider 数据和测试文件与 Alpine 包一致；
+  Release 同时提供 `dsh-mu.deb` 稳定名。实例与网关仍使用自带的 Alpine jail 模板，
+  Debian 只替换宿主控制面。
+- 服务管理新增 systemd 后端：在 Debian 13 上为 `dsh-mu-cgroup`、`dsh-mu-runtimes`、
+  `dsh-mu-instances`、`dsh-mu-gateway`、`dsh-mud`、`dsh-mu-watchdog`、`dsh-mu-egress`
+  生成并启用 systemd unit；控制面原有的 `rc-service`/`rc-update` 调用在 systemd 宿主上
+  自动翻译为 `systemctl`，Alpine 仍走 OpenRC。实例/扩展在 Debian 上默认由平台直管。
+- 宿主依赖改用 apt 安装；`dsh-muctl doctor` 按宿主区分 Alpine/Debian 的必需命令与引导检查；
+  Alpine 版本检测不再把 Debian 的版本号当成 guest 模板版本；Debian 上构建 jail 模板时
+  不再要求宿主有 `/etc/apk/keys`（使用镜像自带 keys）。
+- 网关在 systemd 宿主上保持在 `dsh-mu-gateway.service` 的 cgroup 中，`systemctl restart`
+  能真正杀掉旧 master；平台仍然保留自己的 `Gateway` cgroup kill 路径。
+- `dsh-muctl upgrade` 现在同时接受 `.apk` 与 `.deb`：自动识别包内版本、`dpkg -i` 安装、
+  失败时从同目录的旧 `.deb` 回滚；版本/后台 job 提示按实际包类型显示。
+- 修复 `ensure_dsh_native_modules` 在 `node-pty/build/Release` 目录尚不存在时提前跳过的问题
+  （首次 npm 安装的运行时会一直报缺 `pty.node`）。
+- `instance create` 补齐 `--cpu-cores` / `--mem-mb` / `--pids-num`，并修正 `--mem` /
+  `--mem-mb` 的解析与软限推导（此前传 `--mem 2G` 或 `--mem-mb` 可能写出非法的 cgroup
+  值或触发 TypeError）。
+- 文档：README 增加 Debian 13 安装路径；docs/05 增加 .deb 构建/安装；docs/33 更新 Release
+  资产；docs/26 标记 Debian 宿主支持完成（Docker/多机仍不排期）；
+  VERSION/APKBUILD = 1.9.376
+
 ## 1.9.375（L1：catalog route 覆盖 Bedrock/Vertex/Azure/Mistral/Radius；L2：Cloudflare account_id 自动推导）
 
 - L1（catalog-route）：plan 渲染新增 catalog route —— `amazon-bedrock`、`azure`

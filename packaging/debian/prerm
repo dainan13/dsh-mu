@@ -1,0 +1,16 @@
+#!/bin/sh
+# Debian prerm: stop platform services and remove their generated systemd units
+# on package removal. An upgrade leaves them running; postinst restarts them.
+set -e
+if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ]; then
+	if command -v systemctl >/dev/null 2>&1; then
+		for unit in /etc/systemd/system/dsh-mu*.service; do
+			[ -e "$unit" ] || continue
+			name=$(basename "$unit")
+			systemctl disable --now "$name" >/dev/null 2>&1 || true
+			rm -f "$unit"
+		done
+		systemctl daemon-reload >/dev/null 2>&1 || true
+	fi
+fi
+exit 0

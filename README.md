@@ -1,6 +1,6 @@
 # dsh-mu — DeepSeek Harness 多实例托管平台
 
-一个统一网关 + 服务端 CLI，把多个 DeepSeek Harness 实例托管在同一台 Alpine 主机上：
+一个统一网关 + 服务端 CLI，把多个 DeepSeek Harness 实例托管在同一台 Alpine 或 Debian 13 主机上：
 
 - 用户只访问 `http://<网关>/`，未登录跳登录页，登录后按会话被反向代理到**自己的实例**；
 - 每个实例跑在独立的 **jail**（mount namespace + UTS namespace + chroot + cgroup v2）里，
@@ -20,9 +20,9 @@
 | 组件 | 位置 | 说明 |
 |---|---|---|
 | 网关 | `/etc/nginx/{conf.d,http.d}/dsh-mu-*.conf` + `/usr/local/lib/dsh-mu/lua/*.lua` | OpenResty：登录页、会话 cookie、按会话选上游、上游 cookie 注入、WebSocket 反代 |
-| 控制面 CLI | `/usr/local/sbin/dsh-muctl` | Python3 标准库；用户、实例、限额、日志、渲染状态视图、OpenRC 服务 |
+| 控制面 CLI | `/usr/local/sbin/dsh-muctl` | Python3 标准库；用户、实例、限额、日志、渲染状态视图、OpenRC（Alpine）/systemd（Debian）服务 |
 | jail 运行器 | `/usr/local/sbin/dsh-mu-jail` | POSIX sh；unshare → bind 挂载 → chroot → 丢 capability → exec `dsh web` |
-| cgroup 委派 | `/usr/local/sbin/dsh-mu-cgroup-init` + OpenRC `dsh-mu-cgroup` | 每次开机把 cgroup 控制器委派给 `/sys/fs/cgroup/dsh-mu` |
+| cgroup 委派 | `/usr/local/sbin/dsh-mu-cgroup-init` + `dsh-mu-cgroup`（OpenRC/systemd） | 每次开机把 cgroup 控制器委派给 `/sys/fs/cgroup/dsh-mu` |
 
 ## 安装
 
@@ -55,6 +55,30 @@ dsh-muctl install --gateway-host <这台机器的主机名或 IP>
 
 > 内网/离线机器：先在一台能上网的机器 `wget` 下 `dsh-mu.apk`，`scp` 上去，
 > 再 `apk add --allow-untrusted ./dsh-mu.apk`（同样是本地文件路径）。
+
+### Debian 13（trixie，systemd）一行安装
+
+宿主只替换控制面；每个实例和网关仍然跑在自带的 Alpine jail 根文件系统里，
+所以 Debian 上不需要安装 nginx/openresty，也不需要改内核。
+
+```sh
+cd /tmp
+wget -O dsh-mu.deb \
+  https://github.com/dainan13/dsh-mu/releases/latest/download/dsh-mu.deb
+apt install ./dsh-mu.deb
+dsh-muctl install --gateway-host <这台机器的主机名或 IP>
+```
+
+- 包会依赖并安装 `python3`、`util-linux`、`logrotate`、`curl`、`ca-certificates`、
+  `openssl`、`nftables`、`openssh-client`、`procps`、`iproute2`、`systemd`。
+- `dsh-muctl install` 仍会下载 Alpine 模板、在 chroot 里构建网关（openresty）
+  并安装 `@deepseek-ai/dsh`；构建模板不要求宿主有 `apk`/`/etc/apk/keys`。
+- 服务由 systemd 托管：`dsh-mu-cgroup`、`dsh-mu-runtimes`、`dsh-mu-instances`、
+  `dsh-mu-gateway`、`dsh-mud`、`dsh-mu-watchdog`、`dsh-mu-egress`。
+- 升级：`dsh-muctl upgrade /root/dsh-mu_<version>-0_all.deb --wait`
+  （也接受 `.apk`；失败会尝试回滚到同目录的旧包）。
+- 从源码安装同样可用：
+  `sh install/install.sh --gateway-host dsh-mu`（脚本会按 apk/apt 选择宿主包管理器）。
 
 ### 从源码安装（开发机打包）
 

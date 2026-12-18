@@ -10,21 +10,26 @@
 - 每个用户一个 **jailed 实例**（mount ns + chroot + cgroup v2，能力全清），各自独立 rootfs、端口、限额；
 - 前面是**纯 OpenResty + Lua** 的网关：登录、会话、上游 cookie 代持、用户面板注入、`/admin/` 管理面；
 - 管理面 = `dsh-muctl`（CLI，可导入库）+ `dsh-mud`（回环后端）+ 管理页面；
-- 以**单个 .apk** 分发，`apk add` 后一条 `dsh-muctl install` 完成落地；升级/卸载**保留数据**；
-- 目标环境：Alpine 3.2x + OpenRC，裸机或 LXC 均可。
+- 以**单个 .apk（Alpine）/ .deb（Debian 13）** 分发，安装后一条 `dsh-muctl install` 完成落地；升级/卸载**保留数据**；
+- 目标环境：Alpine 3.2x + OpenRC，或 Debian 13 + systemd，裸机或 LXC 均可；
+  实例与网关仍运行在自带的 Alpine jail 模板里。
 
 ## 2. 交付物
 
 | 路径 | 内容 |
 |---|---|
 | `dsh-mu-<ts>.tgz` | 完整源码与文档（本目录打包） |
-| `dist/dsh-mu-<ver>-r0.apk` | 构建产物：单文件、**未签名 v3 包**（`apk mkpkg` 生成，无需 abuild/密钥；安装用 `--allow-untrusted`） |
+| `dist/dsh-mu-<ver>-r0.apk` | Alpine 构建产物：单文件、**未签名 v3 包**（`apk mkpkg` 生成，无需 abuild/密钥；安装用 `--allow-untrusted`） |
+| `dist/dsh-mu_<ver>-0_all.deb` | Debian 13 构建产物：systemd 宿主包（`sh packaging/make-deb.sh`） |
 | `docs/01-需求整理.md` … `docs/06-运维手册.md` | 需求 → 架构 → 实测 → 验收 → 打包 → 运维 |
 | `tests/` | 31 层验收脚本（见下），可单独运行 |
 
 包内**不含** ~140MB 的 jail 模板（由 `dsh-muctl install` 现场用 apk 构建），也不含任何 `/etc/dsh-mu` 或实例数据。
 
 ## 3. 装起来（干净 Alpine）
+
+> Debian 13：`apt install ./dsh-mu_<ver>-0_all.deb`，再跑 `dsh-muctl install`；
+> 详细步骤见 README「Debian 13 一行安装」与 docs/05-打包与安装.md §3.2。
 
 ```sh
 # 1) 装包（产物按设计不签名，必须 --allow-untrusted）
@@ -46,7 +51,7 @@ dsh-muctl user add alice --password '<强口令>'
 `dsh-muctl install` 之后 `dsh-muctl restore <归档> --force` —— 账号（口令散列）、会话密钥、网关视图、
 实例 home 文件都会回来，随后服务即可对外。演练断言的 10 项见 `docs/04-验收报告.md` §22。
 
-升级：`apk add --allow-untrusted <新包> && dsh-muctl install`（数据不动）。
+升级：`dsh-muctl upgrade <新包> --wait`（.apk/.deb 均可；数据不动）。
 卸载：`apk del dsh-mu`（**程序删掉、`/etc/dsh-mu` 与实例数据保留**）。
 
 ## 4. 证明它是好的（一条命令）

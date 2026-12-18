@@ -1,5 +1,5 @@
 #!/bin/sh
-# install.sh - deploy the dsh-mu platform on this host (Alpine + OpenRC).
+# install.sh - deploy the dsh-mu platform on this host (Alpine/OpenRC or Debian/systemd).
 #
 #   sh install.sh [--gateway-host HOST] [--model-api-key KEY] [--force-template]
 #
@@ -19,7 +19,14 @@ echo "install.sh: source=$SRC"
 # call it (everything else is handled by `dsh-muctl install`).
 if ! command -v python3 >/dev/null 2>&1; then
 	echo "install.sh: installing python3 ..."
-	apk add --no-cache python3
+	if command -v apk >/dev/null 2>&1; then
+		apk add --no-cache python3
+	elif command -v apt-get >/dev/null 2>&1; then
+		DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3
+	else
+		echo "install.sh: neither apk nor apt-get found; install python3 first" >&2
+		exit 1
+	fi
 fi
 
 mkdir -p /usr/local/sbin /usr/local/lib/dsh-mu/lua /usr/local/lib/dsh-mu/python \

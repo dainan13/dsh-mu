@@ -2,8 +2,9 @@
 """dsh-muctl - control plane for the DeepSeek Harness multi-instance platform.
 
 Manages local accounts, per-user jailed DSH instances, cgroup limits and the
-OpenRC services that supervise them. The gateway itself is pure OpenResty+Lua;
-this CLI is its only writer and the single source of truth (`state.json`).
+OpenRC (Alpine) / systemd (Debian) services that supervise them. The gateway
+itself is pure OpenResty+Lua; this CLI is its only writer and the single source
+of truth (`state.json`).
 
 Everything here is Python standard library only.
 """
@@ -569,9 +570,96 @@ def ensure_root():
         die("must run as root")
 
 
+def host_os_id() -> str:
+    """`ID` from /etc/os-release ('alpine', 'debian', …). Empty when unknown."""
+    for line in (read_text("/etc/os-release") or "").splitlines():
+        if line.startswith("ID="):
+            return line.split("=", 1)[1].strip().strip('"').lower()
+    return ""
+
+
+def init_is_systemd() -> bool:
+    """True on a systemd PID1 (Debian target); Alpine uses OpenRC."""
+    return os.path.isdir("/run/systemd/system") and bool(shutil.which("systemctl"))
+
+
+def systemd_unit_path(unit: str) -> str:
+    name = unit if unit.endswith(".service") else unit + ".service"
+    return f"/etc/systemd/system/{name}"
+
+
+def service_unit_exists(unit: str) -> bool:
+    """Whether a service unit exists for the current init system."""
+    if init_is_systemd():
+        return os.path.exists(systemd_unit_path(unit))
+    return os.path.exists(f"/etc/init.d/{unit}")
+
+
+def _systemd_rc_translate(cmd: list[str]):
+    """Translate OpenRC's rc-service/rc-update calls on a systemd host.
+
+    The rest of the control plane is written in OpenRC terms (start/stop/status/
+    zap, add/del runlevel). Keeping one translation point means Debian support
+    does not need a second copy of every service lifecycle path.
+    """
+    if not init_is_systemd() or not cmd:
+        return None
+    prog = os.path.basename(str(cmd[0]))
+    if prog == "rc-service":
+        if len(cmd) < 2:
+            return None
+        unit = str(cmd[1])
+        unit = unit if unit.endswith(".service") else unit + ".service"
+        action = str(cmd[2]) if len(cmd) > 2 else "status"
+        if action == "status":
+            res = subprocess.run(["systemctl", "is-active", unit],
+                                 capture_output=True, text=True)
+            active = res.stdout.strip() in ("active", "activating", "reloading")
+            return subprocess.CompletedProcess(
+                cmd, 0 if active else 3,
+                "status: started\n" if active else "status: stopped\n", "")
+        if action == "zap":
+            subprocess.run(["systemctl", "stop", unit], capture_output=True, text=True)
+            subprocess.run(["systemctl", "reset-failed", unit],
+                           capture_output=True, text=True)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if action in ("start", "stop", "restart", "reload", "try-restart",
+                      "reload-or-restart", "try-reload-or-restart"):
+            res = subprocess.run(["systemctl", action, unit],
+                                 capture_output=True, text=True)
+            return subprocess.CompletedProcess(cmd, res.returncode, res.stdout, res.stderr)
+        return None
+    if prog == "rc-update":
+        if len(cmd) < 2:
+            return None
+        action = str(cmd[1])
+        if action in ("add", "del", "delete") and len(cmd) >= 3:
+            unit = str(cmd[2])
+            unit = unit if unit.endswith(".service") else unit + ".service"
+            if not os.path.exists(systemd_unit_path(unit)):
+                # Legacy per-instance / per-extension OpenRC units do not exist on
+                # a Debian host (those are platform-managed there).
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            verb = "enable" if action == "add" else "disable"
+            res = subprocess.run(["systemctl", verb, unit],
+                                 capture_output=True, text=True)
+            return subprocess.CompletedProcess(cmd, res.returncode, res.stdout, res.stderr)
+        if action == "show":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return None
+    return None
+
+
 def run(cmd, check=True, capture=False, **kw):
     if isinstance(cmd, str):
         cmd = ["/bin/sh", "-c", cmd]
+    translated = _systemd_rc_translate(cmd) if isinstance(cmd, list) else None
+    if translated is not None:
+        res = translated
+        if check and res.returncode != 0:
+            out = (res.stderr or res.stdout or "").strip() if capture else ""
+            die(f"command failed ({res.returncode}): {' '.join(cmd)} {out}")
+        return res
     try:
         res = subprocess.run(cmd, capture_output=capture, text=True, **kw)
     except FileNotFoundError:
@@ -1103,8 +1191,11 @@ def render_gateway(st: dict):
     # 迁移：老版本的网关单元直接 exec nginx，崩溃重试时会卡在残留 socket 上；
     # 新版经 gateway-run.sh 先清理再 exec（1.9.236 起）。这里把单元补上。
     with contextlib.suppress(Exception):
-        if os.path.exists(GATEWAY_SERVICE):
-            body = read_text(GATEWAY_SERVICE) or ""
+        _gw_exists = os.path.exists(GATEWAY_SERVICE) or (
+            init_is_systemd() and os.path.exists(systemd_unit_path("dsh-mu-gateway")))
+        if _gw_exists:
+            body = (read_text(GATEWAY_SERVICE) if os.path.exists(GATEWAY_SERVICE)
+                    else read_text(systemd_unit_path("dsh-mu-gateway"))) or ""
             if "gateway-run.sh" not in body:
                 render_gateway_service()
                 info("已把网关单元迁移到 gateway-run.sh（崩溃重试会先清残留 socket）")
@@ -1113,6 +1204,10 @@ def render_gateway(st: dict):
             _n = reap_duplicate_supervisors(_unit)
             if _n:
                 warn(f"{_unit}: 清理了 {_n} 个重复的监督进程")
+    if init_is_systemd() and os.path.exists(systemd_unit_path("dsh-mu-gateway")):
+        with contextlib.suppress(Exception):
+            run(["systemctl", "enable", "dsh-mu-gateway.service"],
+                check=False, capture=True)
     if str(st["config"].get("gateway_mode") or "jail") == "jail":
         # The gateway jail reads its own copy of these files; refresh it on every
         # state change, otherwise the jail keeps serving a stale cookie/state.
@@ -1129,7 +1224,7 @@ def render_gateway(st: dict):
             # 挂载/端口这类改动 SIGHUP 带不进来 → 必须真的重启（且要按 cgroup 杀干净）
             info("gateway jail 配置变化（挂载/端口），正在安全重启网关")
             run(["/sbin/rc-service", "dsh-mu-gateway", "stop"], check=False)
-            cgroup_kill("/sys/fs/cgroup/dsh-mu/gateway")
+            cgroup_kill(gateway_cgroup_path())
             time.sleep(1)
             gateway_prepare_start()
             run(["/sbin/rc-service", "dsh-mu-gateway", "start"], check=False)
@@ -1267,6 +1362,26 @@ def render_instance_conf(st: dict, name: str):
     atomic_write(f"{INST_CONF_DIR}/{name}.conf", "\n".join(lines), mode=0o644)
 
 
+def systemd_write_unit(name: str, text: str, enable: bool = True) -> bool:
+    """Install/replace one systemd unit (no-op when unchanged)."""
+    unit = name if name.endswith(".service") else name + ".service"
+    # A same-named SysV/OpenRC script makes `systemctl enable` delegate to
+    # update-rc.d (and fail); remove it when switching this service to systemd.
+    sysv = f"/etc/init.d/{name[:-8] if name.endswith('.service') else name}"
+    with contextlib.suppress(OSError):
+        if os.path.exists(sysv):
+            os.unlink(sysv)
+    path = systemd_unit_path(unit)
+    body = text.strip() + "\n"
+    changed = (read_text(path) or "") != body
+    if changed:
+        atomic_write(path, body, mode=0o644)
+        run(["systemctl", "daemon-reload"], check=False, capture=True)
+    if enable:
+        run(["systemctl", "enable", unit], check=False, capture=True)
+    return changed
+
+
 INIT_TEMPLATE = """#!/sbin/openrc-run
 # generated by dsh-muctl - one jailed DeepSeek Harness instance
 
@@ -1324,6 +1439,14 @@ def render_service(st: dict, name: str):
                 os.unlink(unit)
             run(["/sbin/rc-update", "del", f"dsh-mu-{name}", "default"], check=False, capture=True)
             info(f"{name}: removed openrc unit (platform supervisor)")
+        systemd_unit = systemd_unit_path(f"dsh-mu-{name}")
+        if init_is_systemd() and os.path.exists(systemd_unit):
+            run(["systemctl", "disable", "--now", f"dsh-mu-{name}.service"],
+                check=False, capture=True)
+            with contextlib.suppress(OSError):
+                os.unlink(systemd_unit)
+            run(["systemctl", "daemon-reload"], check=False, capture=True)
+            info(f"{name}: removed systemd unit (platform supervisor)")
         with contextlib.suppress(Exception):
             write_instance_state(name, expected=read_instance_state(name).get("expected") or "stopped")
         return
@@ -1425,10 +1548,25 @@ start() {
 
 def render_runtimes_service(register: bool = True) -> None:
     """写入 /etc/init.d/dsh-mu-runtimes 并登记到 default runlevel（幂等）。"""
-    atomic_write("/etc/init.d/dsh-mu-runtimes", RUNTIMES_INIT, mode=0o755)
+    if not init_is_systemd():
+        atomic_write("/etc/init.d/dsh-mu-runtimes", RUNTIMES_INIT, mode=0o755)
     if register:
         run(["/sbin/rc-update", "add", "dsh-mu-runtimes", "default"], check=False,
             capture=True)
+    if init_is_systemd():
+        systemd_write_unit("dsh-mu-runtimes", """[Unit]
+Description=dsh-mu runtime images (squashfs mounts)
+After=local-fs.target
+Before=dsh-mu-gateway.service dsh-mu-watchdog.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dsh-muctl runtime ensure-mounted
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+""", enable=register)
 
 
 WATCHDOG_INIT = """#!/sbin/openrc-run
@@ -1463,12 +1601,34 @@ start_pre() {
 
 def render_watchdog_service(register: bool = True) -> None:
     """写入 /etc/init.d/dsh-mu-watchdog 并登记到 default runlevel（幂等）✓"""
-    atomic_write("/etc/init.d/dsh-mu-watchdog", WATCHDOG_INIT, mode=0o755)
+    if not init_is_systemd():
+        atomic_write("/etc/init.d/dsh-mu-watchdog", WATCHDOG_INIT, mode=0o755)
     if register:
         run(["/sbin/rc-update", "add", "dsh-mu-watchdog", "default"], check=False,
             capture=True)
+    if init_is_systemd():
+        systemd_write_unit("dsh-mu-watchdog", """[Unit]
+Description=dsh-mu instance watchdog
+After=network.target dsh-mud.service dsh-mu-cgroup.service dsh-mu-runtimes.service dsh-mu-instances.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/dsh-muctl watchdog --interval 60
+Restart=always
+RestartSec=10
+StandardOutput=append:/var/log/dsh-mu/watchdog.log
+StandardError=append:/var/log/dsh-mu/watchdog.err.log
+
+[Install]
+WantedBy=multi-user.target
+""", enable=register)
     with contextlib.suppress(Exception):
-        if not os.path.exists("/run/dsh-mu-watchdog.pid"):
+        need_start = not os.path.exists("/run/dsh-mu-watchdog.pid")
+        if init_is_systemd():
+            _act = run(["systemctl", "is-active", "dsh-mu-watchdog.service"],
+                       check=False, capture=True)
+            need_start = (str(_act.stdout or "").strip() != "active")
+        if need_start:
             run(["/sbin/rc-service", "dsh-mu-watchdog", "start"], check=False, capture=True)
 
 
@@ -1476,10 +1636,25 @@ def render_cgroup_service(register: bool = True):
     mounted, why = ensure_cgroup2_mounted()
     if not mounted:
         info(f"cgroup v2: {why} (CPU/memory limits will not be enforceable)")
-    atomic_write("/etc/init.d/dsh-mu-cgroup",
-                 CGROUP_INIT_TEMPLATE.replace("@CGROUP_INIT@", CGROUP_INIT), mode=0o755)
+    if not init_is_systemd():
+        atomic_write("/etc/init.d/dsh-mu-cgroup",
+                     CGROUP_INIT_TEMPLATE.replace("@CGROUP_INIT@", CGROUP_INIT), mode=0o755)
     if register:
         run(["/sbin/rc-update", "add", "dsh-mu-cgroup", "boot"], check=False)
+    if init_is_systemd():
+        systemd_write_unit("dsh-mu-cgroup", """[Unit]
+Description=dsh-mu cgroup v2 delegation
+After=local-fs.target
+Before=dsh-mu-runtimes.service dsh-mu-gateway.service dsh-mu-watchdog.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dsh-mu-cgroup-init
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+""", enable=register)
 
 
 NGINX_USER = "nginx"
@@ -1685,12 +1860,29 @@ def ensure_admin_token() -> str:
 
 def render_admin_service(cfg: dict, register: bool = True):
     listen = str(cfg.get("admin_listen") or "127.0.0.1:8787")
-    atomic_write(ADMIN_SERVICE,
-                 ADMIN_SERVICE_TEMPLATE.replace("@ADMIN_BIN@", ADMIN_BIN)
-                                       .replace("@ADMIN_LISTEN@", listen),
-                 mode=0o755)
+    if not init_is_systemd():
+        atomic_write(ADMIN_SERVICE,
+                     ADMIN_SERVICE_TEMPLATE.replace("@ADMIN_BIN@", ADMIN_BIN)
+                                           .replace("@ADMIN_LISTEN@", listen),
+                     mode=0o755)
     if register:
         run(["/sbin/rc-update", "add", "dsh-mud", "default"], check=False)
+    if init_is_systemd():
+        systemd_write_unit("dsh-mud", f"""[Unit]
+Description=dsh-mu admin backend (loopback API)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart={ADMIN_BIN} --listen {listen}
+Restart=always
+RestartSec=5
+StandardOutput=append:{LOGS}/admin.log
+StandardError=append:{LOGS}/admin.err.log
+
+[Install]
+WantedBy=multi-user.target
+""", enable=register)
 
 
 def install_admin(cfg: dict, restart: bool = True) -> bool:
@@ -2003,10 +2195,25 @@ start() {
 def ensure_egress_service() -> None:
     path = "/etc/init.d/dsh-mu-egress"
     text = render_egress_service()
-    cur = read_text(path) or ""
-    if cur != text:
-        atomic_write(path, text, mode=0o755)
+    if not init_is_systemd():
+        cur = read_text(path) or ""
+        if cur != text:
+            atomic_write(path, text, mode=0o755)
     run(["/sbin/rc-update", "add", "dsh-mu-egress", "default"], check=False, capture=True)
+    if init_is_systemd():
+        systemd_write_unit("dsh-mu-egress", """[Unit]
+Description=dsh-mu egress rules (nftables per-instance policy)
+After=local-fs.target dsh-mu-cgroup.service dsh-mu-instances.service
+Wants=dsh-mu-cgroup.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'i=0; while [ $i -lt 30 ]; do /usr/local/sbin/dsh-muctl egress restore >/dev/null 2>&1 || true; if nft list tables 2>/dev/null | grep -q dshmu; then exit 0; fi; i=$((i+1)); sleep 10; done; exit 0'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+""")
     if not _port_open(0):
         pass
 
@@ -2120,6 +2327,16 @@ def sync_all(st: dict):
     # be visible to every render even when the caller still holds an older state
     # snapshot (that mismatch once left a stale TLS block in the nginx fragment).
     st["config"] = load_config(st["config"])
+    # Keep the admin unit in step with admin_listen / package upgrades (systemd
+    # hosts need an existing unit before the freshness checks can start it).
+    if init_is_systemd() and os.path.exists(ADMIN_TOKEN_PATH):
+        with contextlib.suppress(Exception):
+            render_admin_service(st["config"])
+    if init_is_systemd():
+        # A fresh `install` runs sync_all (not cmd_sync); make sure the boot
+        # recovery unit exists before the first reboot.
+        with contextlib.suppress(Exception):
+            render_instances_service()
     # Keep a platform record for every configured system administrator so the
     # gateway can validate their sessions (and demote stale platform admins).
     ensure_system_admins(st)
@@ -2184,6 +2401,8 @@ def sync_all(st: dict):
     with contextlib.suppress(Exception):
         ext_reload(quiet=True)
     with contextlib.suppress(Exception):
+        if not os.path.exists(ADMIN_TOKEN_PATH) or not service_unit_exists("dsh-mud"):
+            raise RuntimeError("admin backend not installed yet")
         probe = run(["/sbin/rc-service", "dsh-mud", "status"], check=False, capture=True)
         # 「started」可能是假的 ✗：端口被上一代 python 占着（客户机上占了 15 小时）
         # → 只有"端口持有者 == 当前 supervisor 的子进程"才算真的在跑 ✓
@@ -2251,6 +2470,8 @@ def sync_all(st: dict):
 
 def host_alpine_version() -> str | None:
     """Release branch of this host as an apk repository path component (v3.24)."""
+    if host_os_id() != "alpine":
+        return None
     try:
         with open("/etc/os-release") as fh:
             for line in fh:
@@ -2271,6 +2492,10 @@ def resolve_alpine_version(cfg: dict) -> str:
         return configured
     detected = host_alpine_version()
     if not detected:
+        # The guest template is Alpine even when the host is Debian: use the
+        # default generation the template image picker normally supplies.
+        if host_os_id() != "alpine":
+            return "v3.24"
         die("could not detect the Alpine release from /etc/os-release; "
             "set ALPINE_VERSION in /etc/dsh-mu/dsh-mu.conf explicitly")
     return detected
@@ -2686,8 +2911,13 @@ def build_template(st: dict, force: bool = False, interactive: bool | None = Non
     mirror = str(cfg["alpine_mirror"]).rstrip("/")
     atomic_write(f"{rootfs}/etc/apk/repositories",
                  f"{mirror}/{version}/main\n{mirror}/{version}/community\n")
-    for key in glob.glob("/etc/apk/keys/*"):
-        shutil.copy2(key, f"{rootfs}/etc/apk/keys/{os.path.basename(key)}")
+    # On Alpine the host's keys are authoritative; on Debian there is no host
+    # /etc/apk/keys, so keep the keys the Alpine image/package itself ships.
+    host_keys = glob.glob("/etc/apk/keys/*")
+    if host_keys:
+        os.makedirs(f"{rootfs}/etc/apk/keys", exist_ok=True)
+        for key in host_keys:
+            shutil.copy2(key, f"{rootfs}/etc/apk/keys/{os.path.basename(key)}")
     with contextlib.suppress(OSError):
         shutil.copy2("/etc/resolv.conf", f"{rootfs}/etc/resolv.conf")
 
@@ -3027,7 +3257,7 @@ def unit_is_supervised(unit: str) -> bool:
 
 def service_action(name: str, action: str, check: bool = True):
     svc = f"dsh-mu-{name}"
-    if not os.path.exists(f"/etc/init.d/{svc}"):
+    if not service_unit_exists(svc):
         if action in ("stop", "status"):
             return
         die(f"service {svc} not installed")
@@ -3691,6 +3921,16 @@ def stale_supervisors(unit: str) -> list[int]:
 
 def service_child_pids(unit: str) -> set[int]:
     """当前 supervise-daemon 的直接子进程（重启时用来"保护"新进程 ✓）。"""
+    if init_is_systemd():
+        unit_name = unit if unit.endswith(".service") else unit + ".service"
+        res = run(["systemctl", "show", "-p", "MainPID", "--value", unit_name],
+                  check=False, capture=True)
+        pids: set[int] = set()
+        with contextlib.suppress(ValueError):
+            pid = int((res.stdout or "").strip().splitlines()[-1] or "0")
+            if pid > 0:
+                pids.add(pid)
+        return pids
     pids: set[int] = set()
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
@@ -3777,6 +4017,9 @@ def instance_supervisor_mode(st: dict, name: str) -> str:
     存在**实例字段**上而不是全局 config：config 的键是被白名单管理的，
     写进去会被丢弃（.70 实测：save_state 后读不回来）✗
     """
+    if init_is_systemd():
+        # Debian has systemd, not OpenRC; the platform supervisor is the only mode.
+        return "platform"
     # P3：模式以 sqlite 为准（instances_state.supervisor），state.json 字段迁移期兜底
     with contextlib.suppress(Exception):
         db = state_db_connect()
@@ -3994,7 +4237,10 @@ def restart_instances_for_plan(st: dict, plan: dict) -> list[str]:
 
 
 def instance_status(name: str) -> str:
-    if not os.path.exists(f"/etc/init.d/dsh-mu-{name}"):
+    if not service_unit_exists(f"dsh-mu-{name}"):
+        inst = (load_state().get("instances") or {}).get(name)
+        if inst and instance_supervisor_mode(load_state(), name) == "platform":
+            return "platform"
         return "absent"
     res = run(["/sbin/rc-service", f"dsh-mu-{name}", "status"], check=False, capture=True)
     text = (res.stdout or "") + (res.stderr or "")
@@ -4176,6 +4422,13 @@ def jails_supported() -> bool:
     return res.returncode == 0
 
 
+def gateway_cgroup_path() -> str:
+    """Where the gateway jail lives: systemd's unit cgroup or the OpenRC path."""
+    if init_is_systemd():
+        return "/sys/fs/cgroup/system.slice/dsh-mu-gateway.service"
+    return "/sys/fs/cgroup/dsh-mu/gateway"
+
+
 def gateway_paths() -> dict:
     paths = {"rootfs": f"{GATEWAY_DIR}/rootfs", "conf": f"{GATEWAY_DIR}/conf",
              "logs": f"{GATEWAY_DIR}/logs", "home": f"{GATEWAY_DIR}/home",
@@ -4317,7 +4570,7 @@ INSTANCE_WORK={paths['work']}
 PORT={port}
 INST_UID=0
 INST_GID=0
-CGROUP_PATH=/sys/fs/cgroup/dsh-mu/gateway
+CGROUP_PATH={gateway_cgroup_path()}
 EXTRA_MOUNTS={mounts}
 KEEP_CAPS=net_bind_service
 DSH_RUNTIME_DIR={paths['rootfs']}/nonexistent
@@ -4461,7 +4714,7 @@ def render_gateway_service() -> str:
             .replace("@NAME@", "__gateway")
             .replace("@JAIL@", jail)
             .replace("@BASE@", GATEWAY_DIR)
-            .replace("@CGROUP@", "/sys/fs/cgroup/dsh-mu/gateway")
+            .replace("@CGROUP@", gateway_cgroup_path())
             .replace("dsh-mu instance __gateway", "dsh-mu gateway (platform jail)")
             .replace("DeepSeek Harness instance '__gateway' (mount-ns + chroot + cgroup jail)",
                      "dsh-mu gateway: openresty inside a mount-ns + chroot + cgroup jail"))
@@ -4470,7 +4723,27 @@ def render_gateway_service() -> str:
     cmd = f"/usr/local/lib/dsh-mu/gateway-run.sh -c {GATEWAY_CONF_IN_JAIL}/nginx.conf"
     body = body.replace('command_args="__gateway"',
                         'command_args="--conf ' + GATEWAY_CONF + ' __gateway -- ' + cmd + '"')
-    atomic_write(GATEWAY_SERVICE, body, mode=0o755)
+    if not init_is_systemd():
+        atomic_write(GATEWAY_SERVICE, body, mode=0o755)
+    if init_is_systemd():
+        systemd_write_unit("dsh-mu-gateway", f"""[Unit]
+Description=dsh-mu gateway (openresty in a platform jail)
+After=network.target dsh-mu-cgroup.service dsh-mu-runtimes.service
+Requires=dsh-mu-cgroup.service
+Wants=dsh-mu-runtimes.service
+
+[Service]
+Type=simple
+ExecStart={jail} --conf {GATEWAY_CONF} __gateway -- {cmd}
+Restart=always
+RestartSec=5
+KillMode=control-group
+StandardOutput=append:{LOGS}/gateway.log
+StandardError=append:{LOGS}/gateway.err.log
+
+[Install]
+WantedBy=multi-user.target
+""")
     return GATEWAY_SERVICE
 
 
@@ -4538,7 +4811,7 @@ def cmd_gateway_jail(args):
     if sub in ("start", "restart"):
         if sub == "restart":
             run(["/sbin/rc-service", "dsh-mu-gateway", "stop"], check=False)
-            cgroup_kill("/sys/fs/cgroup/dsh-mu/gateway")
+            cgroup_kill(gateway_cgroup_path())
             run(["pkill", "-9", "-f", f"{GATEWAY_CONF}"], check=False)
             time.sleep(1)
             sub_start = "start"
@@ -4556,7 +4829,7 @@ def cmd_gateway_jail(args):
         # direct child, and the jailed nginx (plus its lua_shared_dict, which holds the
         # admin-token cache and the login rate limiter) survived on a customer box.
         # Reaping the cgroup here makes `gateway stop` mean "no nginx left".
-        cgroup_kill("/sys/fs/cgroup/dsh-mu/gateway")
+        cgroup_kill(gateway_cgroup_path())
         leftover = run(["pgrep", "-f", f"{GATEWAY_CONF}"], check=False, capture=True)
         if (leftover.stdout or "").strip():
             run(["pkill", "-9", "-f", f"{GATEWAY_CONF}"], check=False)
@@ -5927,6 +6200,18 @@ def ensure_default_kilo_plan() -> str | None:
     return pid
 
 
+def install_host_packages(pkgs: list[str]) -> None:
+    """Install host dependencies with the native package manager (Alpine or Debian)."""
+    if shutil.which("apk") and host_os_id() == "alpine":
+        run(["apk", "add", "--no-cache"] + pkgs)
+        return
+    if shutil.which("apt-get"):
+        env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+        run(["apt-get", "install", "-y", "--no-install-recommends"] + pkgs, env=env)
+        return
+    die("no supported host package manager (need apk or apt-get)")
+
+
 def cmd_install(args):
     ensure_root()
     cfg_missing = not os.path.exists(STATE_PATH)
@@ -5963,13 +6248,21 @@ def cmd_install(args):
     mode_now = str(st["config"].get("gateway_mode") or "jail")
     # No node on the host any more: the DSH runtime is installed inside the
     # gateway template (which carries nodejs/npm).
-    pkgs = ["util-linux", "python3", "logrotate", "curl"]
-    if mode_now != "jail":
-        # Only the legacy host-nginx mode needs these on the host; in jail mode the
-        # gateway's openresty lives inside its own rootfs.
-        pkgs += ["openresty", "lua-resty-string", "lua-resty-hmac", "lua-resty-openssl"]
-    info(f"installing platform packages ({mode_now} mode) ...")
-    run(["apk", "add", "--no-cache"] + pkgs)
+    if host_os_id() == "alpine":
+        pkgs = ["util-linux", "python3", "logrotate", "curl"]
+        if mode_now != "jail":
+            # Only the legacy host-nginx mode needs these on the host; in jail mode the
+            # gateway's openresty lives inside its own rootfs.
+            pkgs += ["openresty", "lua-resty-string", "lua-resty-hmac", "lua-resty-openssl"]
+        info(f"installing platform packages ({mode_now} mode) ...")
+        install_host_packages(pkgs)
+    else:
+        if mode_now != "jail":
+            die("gateway_mode=host is Alpine-only; use the default jail mode on Debian")
+        pkgs = ["python3", "util-linux", "logrotate", "curl", "ca-certificates",
+                "openssl", "nftables", "openssh-client", "procps", "iproute2"]
+        info(f"installing platform packages ({mode_now} mode) ...")
+        install_host_packages(pkgs)
     version = st["config"].get("dsh_version") or "latest"
     if mode_now != "jail" and not getattr(args, "skip_dsh", False):
         # legacy host-nginx mode keeps the runtime in the host's global npm dir
@@ -6003,8 +6296,15 @@ def cmd_install(args):
         build_gateway_jail(st, force=args.force_template)
         install_dsh_runtime(st, version, force=args.force_dsh,
                             skip=getattr(args, "skip_dsh", False))
+        with contextlib.suppress(Exception):
+            ensure_dsh_native_modules(quiet=True)
         run(["/sbin/rc-service", "dsh-mu-gateway", "restart"], check=False)
-        health = gateway_health(int(st["config"].get("gateway_listen", 80)))
+        health = {"ok": False}
+        for _ in range(20):
+            health = gateway_health(int(st["config"].get("gateway_listen", 80)))
+            if health.get("ok"):
+                break
+            time.sleep(1.0)
         if health["ok"]:
             info(f"gateway jail is answering on port {health['port']} (HTTP {health['http']})")
         else:
@@ -6017,7 +6317,7 @@ def cmd_install(args):
     rot = install_logrotate(st["config"])
     info(f"log rotation: {rot}" if rot else
          "log rotation: logrotate not present; schedule `dsh-muctl logs rotate` yourself "
-         "(apk add logrotate for the daily drop-in)")
+         "(install logrotate for the daily drop-in)")
     # 网关刚启动时会用自己配置里的 0700 重建 proxy_temp ✗
     # → 起完服务再修一次权限 ✓（虽然我们现在给足了内存缓冲、不让它落盘 ✓
     #    但重启/大响应等边缘情况仍可能用到临时文件 ✓ 保险起见）
@@ -6294,11 +6594,14 @@ def create_instance(st: dict, name: str, user: str, cpu, mem, pids, port,
     os.makedirs(f"{base}/home", exist_ok=True)
     os.makedirs(f"{base}/workspace", exist_ok=True)
     inject_jail_user(rootfs, uid, uid)
+    mem_value = (parse_mem_mb(mem_mb) if mem_mb else
+                 (parse_mem_max(mem) if mem else str(st["config"]["default_mem_max"])))
+    mem_high = "max" if mem_value == "max" else str(derive_mem_high(int(mem_value)))
     inst = {
         "name": name, "user": user, "port": iport, "uid": uid, "gid": uid,
         "cpu_max": (parse_cpu_max(cpu_cores) if cpu_cores else (cpu or st["config"]["default_cpu_max"])),
-        "mem_max": (parse_mem_mb(mem_mb) if mem_mb else (mem or str(st["config"]["default_mem_max"]))),
-        "mem_high": str(derive_mem_high(parse_mem_mb(mem_mb) if mem_mb else int(str(st["config"]["default_mem_max"])))),
+        "mem_max": mem_value,
+        "mem_high": mem_high,
         "pids_max": (parse_pids_max(pids_num) if pids_num else (pids or str(st["config"]["default_pids_max"]))),
         "state": "stopped", "service": f"dsh-mu-{name}",
         "upstream": {"host": f"127.0.0.1:{iport}", "cookie": "", "minted_at": 0},
@@ -6602,6 +6905,8 @@ def ext_marker_path(name: str) -> str:
 
 def ext_platform_mode(name: str) -> bool:
     """P3：扩展的 supervisor 模式存在 sqlite（extensions_state.supervisor）"""
+    if init_is_systemd():
+        return True
     with contextlib.suppress(Exception):
         db = state_db_connect()
         row = db.execute("SELECT supervisor FROM extensions_state WHERE name=?", (name,)).fetchone()
@@ -6766,10 +7071,26 @@ stop() {
 
 
 def render_instances_service(register: bool = True) -> None:
-    atomic_write("/etc/init.d/dsh-mu-instances", INSTANCES_INIT, mode=0o755)
+    if not init_is_systemd():
+        atomic_write("/etc/init.d/dsh-mu-instances", INSTANCES_INIT, mode=0o755)
     if register:
         run(["/sbin/rc-update", "add", "dsh-mu-instances", "default"], check=False,
             capture=True)
+    if init_is_systemd():
+        systemd_write_unit("dsh-mu-instances", """[Unit]
+Description=dsh-mu platform-supervised instances and extensions
+After=dsh-mu-cgroup.service dsh-mu-runtimes.service dsh-mu-gateway.service dsh-mud.service
+Wants=dsh-mu-cgroup.service dsh-mu-runtimes.service
+Before=dsh-mu-watchdog.service dsh-mu-egress.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dsh-muctl instance-start-platform --all
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+""", enable=register)
 
 
 def instance_start_throttle(st: dict) -> None:
@@ -14170,6 +14491,12 @@ def dsh_runtime_dirs() -> list[str]:
                         break
         except OSError:
             continue
+    # A fresh install may not have any instance conf yet; the gateway's runtime
+    # (the default dsh runtime) still needs the native module for later instances.
+    with contextlib.suppress(Exception):
+        default_rt = dsh_runtime_dir(load_config())
+        if default_rt and os.path.isdir(default_rt) and default_rt not in dirs:
+            dirs.append(default_rt)
     return dirs
 
 
@@ -14182,12 +14509,17 @@ def ensure_dsh_native_modules(quiet: bool = True) -> list[str]:
         target = os.path.join(rt, PTY_REL)
         if os.path.exists(target):
             continue
+        parent = os.path.dirname(target) or "."
+        if not os.path.isdir(parent):
+            try:
+                os.makedirs(parent, exist_ok=True)
+            except OSError:
+                continue
         # 运行时是**只读 squashfs 挂载** ✗ 写不进去（写会报 Read-only file system）
         # 而且镜像里本来就带 pty ✓ 这里直接跳过，别制造假错误 ✓
-        if not os.access(os.path.dirname(target) or ".", os.W_OK):
+        if not os.access(parent, os.W_OK):
             continue
         try:
-            os.makedirs(os.path.dirname(target), exist_ok=True)
             shutil.copy2(VENDOR_PTY, target)
             os.chmod(target, 0o755)
             fixed.append(rt)
@@ -14215,7 +14547,7 @@ def gateway_needs_restart() -> bool:
 
 
 def restart_admin_if_stale(quiet: bool = False) -> bool:
-    if not os.path.exists("/etc/init.d/dsh-mud"):
+    if not service_unit_exists("dsh-mud"):
         return False
     # 正在处理 HTTP 请求的进程不能把自己重启掉 —— 连接会断，浏览器看到 503
     # （改密/改配额这类操作会走 sync_all → 这里 → 自杀）。
@@ -14370,7 +14702,7 @@ def watchdog_scan(heal: bool = True) -> dict:
     svc_ports = {"dsh-mud": admin_port(),
                  "dsh-mu-gateway": int(cfg_now.get("gateway_listen") or 80)}
     for svc in ("dsh-mud", "dsh-mu-gateway"):
-        if not os.path.exists(f"/etc/init.d/{svc}"):
+        if not service_unit_exists(svc):
             continue
         with contextlib.suppress(Exception):
             reap_service_supervisors(svc, svc_ports.get(svc))
@@ -14627,6 +14959,11 @@ def cmd_watchdog(args):
     with contextlib.suppress(Exception):
         reap_duplicate_supervisors("dsh-mu-watchdog")
     ensure_root()
+    # systemd's Type=simple does not create OpenRC's pidfile; write it ourselves so
+    # the doctor/status checks work identically on both hosts.
+    with contextlib.suppress(OSError):
+        os.makedirs("/run", exist_ok=True)
+        atomic_write("/run/dsh-mu-watchdog.pid", f"{os.getpid()}\n", mode=0o644)
     interval = int(getattr(args, "interval", WATCHDOG_INTERVAL) or WATCHDOG_INTERVAL)
     if getattr(args, "once", False):
         egress_self_heal()
@@ -14756,7 +15093,7 @@ def restart_stale_admin() -> bool:
     rc-service restart 在 openrc 记账丢失时不会真的换进程（实测），
     所以用 stop → pkill → start → 健康检查（admin 端口）。
     """
-    if not os.path.exists("/etc/init.d/dsh-mud"):
+    if not service_unit_exists("dsh-mud"):
         return False
     with contextlib.suppress(OSError):
         mtime = os.path.getmtime("/usr/local/sbin/dsh-mud")
@@ -14810,7 +15147,7 @@ def restart_stale_gateway() -> bool:
     """网关跑在 jail 里（nginx + lua）。当 jail 包装器或网关脚本比进程新时，
     需要**安全重启**：先 stop（cgroup.kill 真杀）再 start —— 不能只 SIGHUP，
     因为 SIGHUP 只重载配置，不会换二进制。"""
-    if not os.path.exists("/etc/init.d/dsh-mu-gateway"):
+    if not service_unit_exists("dsh-mu-gateway"):
         return False
     procs = _proc_pids_matching("dsh-mu-gateway")
     if not procs:
@@ -14844,7 +15181,7 @@ def restart_stale_watchdog() -> bool:
 
     判据：watchdog 进程启动时间 < /usr/local/sbin/dsh-muctl 的 mtime → 重启它。
     """
-    if not os.path.exists("/etc/init.d/dsh-mu-watchdog"):
+    if not service_unit_exists("dsh-mu-watchdog"):
         return False
     try:
         mtime = os.path.getmtime("/usr/local/sbin/dsh-muctl")
@@ -14859,15 +15196,23 @@ def restart_stale_watchdog() -> bool:
             if "dsh-muctl watchdog" in cmd:
                 pids.append((proc_start_epoch(int(pid)), int(pid)))
     if not pids:
+        if init_is_systemd():
+            # systemd unit may have been stopped without a process left to detect.
+            run(["/sbin/rc-service", "dsh-mu-watchdog", "start"],
+                check=False, capture=True)
         return False
     started, _pid = min(pids)
     if started + 2 >= mtime:
         return False
     info("watchdog: 进程比当前 dsh-muctl 更旧（升级后未重启）→ 重启一次")
-    run(["/sbin/rc-service", "dsh-mu-watchdog", "stop"], check=False, capture=True)
-    run(["pkill", "-f", "dsh-muctl watchdog"], check=False, capture=True)
-    time.sleep(1.0)
-    run(["/sbin/rc-service", "dsh-mu-watchdog", "start"], check=False, capture=True)
+    if init_is_systemd():
+        run(["/sbin/rc-service", "dsh-mu-watchdog", "restart"],
+            check=False, capture=True)
+    else:
+        run(["/sbin/rc-service", "dsh-mu-watchdog", "stop"], check=False, capture=True)
+        run(["pkill", "-f", "dsh-muctl watchdog"], check=False, capture=True)
+        time.sleep(1.0)
+        run(["/sbin/rc-service", "dsh-mu-watchdog", "start"], check=False, capture=True)
     time.sleep(2.0)
     fresh = []
     for pid in (os.listdir("/proc") or []):
@@ -15587,6 +15932,57 @@ def latest_other_apk(path: str) -> str:
     return best
 
 
+def package_expected_version(path: str) -> str:
+    """Version inside an .apk or .deb package (without the -rN/-N revision)."""
+    if not str(path).endswith(".deb"):
+        return apk_expected_version(path)
+    verdict = ""
+    if shutil.which("dpkg-deb"):
+        res = run(["dpkg-deb", "-f", path, "Version"], check=False, capture=True)
+        verdict = (res.stdout or "").strip().splitlines()[-1] if res.stdout else ""
+    if not verdict:
+        m = re.search(r"dsh-mu_([0-9][^_]*)_[^_]+\.deb$", os.path.basename(path))
+        if m:
+            verdict = m.group(1)
+    return re.sub(r"-[0-9]+$", "", verdict)
+
+
+def latest_other_package(path: str) -> str:
+    """Newest sibling package of the same kind for rollback (.deb on Debian)."""
+    if not str(path).endswith(".deb"):
+        return latest_other_apk(path)
+    folder = os.path.dirname(os.path.abspath(path)) or "."
+    best, best_mtime = "", 0.0
+    with contextlib.suppress(OSError):
+        for name in os.listdir(folder):
+            if not (name.startswith("dsh-mu_") and name.endswith(".deb")):
+                continue
+            cand = os.path.join(folder, name)
+            if os.path.abspath(cand) == os.path.abspath(path):
+                continue
+            try:
+                mtime = os.path.getmtime(cand)
+            except OSError:
+                continue
+            if mtime > best_mtime:
+                best, best_mtime = cand, mtime
+    return best
+
+
+def install_package_file(path: str) -> subprocess.CompletedProcess:
+    """Install one .apk or .deb with its native package manager."""
+    if str(path).endswith(".deb"):
+        return run(["dpkg", "-i", path], check=False, capture=True)
+    return run(["/sbin/apk", "add", "--allow-untrusted", "--force-overwrite", path],
+               check=False, capture=True)
+
+
+def remove_package_for_rollback(prev_path: str) -> None:
+    if str(prev_path).endswith(".deb"):
+        return
+    run(["/sbin/apk", "del", "dsh-mu"], check=False, capture=True)
+
+
 def upgrade_job_step(job: dict, phase: str, detail: str = "") -> None:
     job["phase"] = phase
     job.setdefault("steps", []).append({"at": int(time.time()), "phase": phase, "detail": detail[:400]})
@@ -15675,11 +16071,11 @@ def _upgrade_run(args):
     path = os.path.abspath(args.apk)
     if not os.path.isfile(path):
         die(f"no such apk: {path}")
-    expected = apk_expected_version(path)
+    expected = package_expected_version(path)
     if not expected:
-        die(f"cannot read the version out of {path} (is it an apk?)")
+        die(f"cannot read the version out of {path} (is it an apk/deb package?)")
     current = _platform_version()
-    prev_apk = args.previous or latest_other_apk(path)
+    prev_apk = args.previous or latest_other_package(path)
     job = {"id": int(time.time()), "apk": path, "expected": expected, "from": current,
            "pid": os.getpid(),
            "previous_apk": prev_apk, "started": int(time.time()), "ok": None,
@@ -15724,15 +16120,14 @@ def _upgrade_run(args):
         die(f"快照失败，未安装：{exc}")
 
     upgrade_job_step(job, "install", path)
-    res = run(["/sbin/apk", "add", "--allow-untrusted", "--force-overwrite", path],
-              check=False, capture=True)
+    res = install_package_file(path)
     output = ((res.stdout or "") + (res.stderr or "")).strip()
     if res.returncode != 0:
         upgrade_job_step(job, "install-failed", output[-300:])
-        job.update({"ok": False, "error": "apk add failed", "output": output[-2000:],
+        job.update({"ok": False, "error": "package install failed", "output": output[-2000:],
                     "finished": int(time.time())})
         upgrade_job_write(job)
-        die(f"apk add 失败：{output[-400:]}")
+        die(f"package install 失败：{output[-400:]}")
     upgrade_job_step(job, "installed", expected)
     # apk 装完，旧进程可能还占着 admin 端口（客户机上出现过 15 小时的孤儿 ✗）
     # → 这里做一次"确定性接手"：zap 掉 supervisor、清掉端口、重新 start ✓
@@ -15837,11 +16232,10 @@ def _upgrade_run(args):
     rolled = False
     if prev_apk and os.path.isfile(prev_apk):
         upgrade_job_step(job, "rollback", f"reinstall {os.path.basename(prev_apk)}")
-        # 这个 apk 没有 --force-downgrade 选项 ✗（回滚演练时实测）
-        # → 先 del 再 add（版本回退唯一可靠的办法 ✓ 代价是钩子多跑一遍 ✓）
-        run(["/sbin/apk", "del", "dsh-mu"], check=False, capture=True)
-        res = run(["/sbin/apk", "add", "--allow-untrusted", "--force-overwrite", prev_apk],
-                  check=False, capture=True)
+        # The .apk path has no --force-downgrade option; del then add is the only
+        # reliable rollback. dpkg -i installs the old .deb directly.
+        remove_package_for_rollback(prev_apk)
+        res = install_package_file(prev_apk)
         out = ((res.stdout or "") + (res.stderr or "")).strip()
         if res.returncode == 0:
             rolled = True
@@ -20719,17 +21113,25 @@ def doctor_checks(st: dict) -> list[dict]:
 
     # ---------------------------------------------------------------- platform
     rel = host_alpine_version()
-    if os.path.exists("/etc/os-release") and rel:
+    os_id = host_os_id()
+    if rel:
         add("alpine release", DOCTOR_PASS, f"{rel} (auto-detected)")
+    elif os_id == "debian":
+        add("alpine release", DOCTOR_PASS,
+            "Debian host (guest jail template is Alpine; release from image/ALPINE_VERSION)")
     else:
         add("alpine release", DOCTOR_FAIL, "/etc/os-release missing or unparsable",
-            "this platform targets Alpine Linux 3.2x; set ALPINE_VERSION explicitly if detection fails")
-    resolved = rel or "?"
+            "this platform targets Alpine Linux or Debian 13 hosts; "
+            "set ALPINE_VERSION explicitly if detection fails")
+    resolved = rel or "v3.24"
     if str(cfg.get("alpine_version", "auto")).lower() == "auto":
         add("configured alpine version", DOCTOR_PASS, f"auto -> {resolved}")
     else:
         add("configured alpine version", DOCTOR_PASS, f"pinned {cfg['alpine_version']}")
-    if community_repo_enabled():
+    if os_id == "debian":
+        add("community repository", DOCTOR_PASS,
+            "not applicable on a Debian host (the Alpine guest template carries its own repositories)")
+    elif community_repo_enabled():
         add("community repository", DOCTOR_PASS, "enabled in /etc/apk/repositories")
     else:
         add("community repository", DOCTOR_FAIL, "community missing",
@@ -20738,8 +21140,12 @@ def doctor_checks(st: dict) -> list[dict]:
     # In jail mode the gateway's nginx lives inside the platform jail, so the host
     # must not be required to have one.
     jail_mode = str(cfg.get("gateway_mode") or "jail") == "jail"
-    required = ["apk", "python3", "unshare", "chroot", "setpriv", "ip",
-                "rc-service", "rc-update"]
+    if os_id == "alpine":
+        required = ["apk", "python3", "unshare", "chroot", "setpriv", "ip",
+                    "rc-service", "rc-update"]
+    else:
+        required = ["python3", "unshare", "chroot", "setpriv", "ip",
+                    "systemctl", "apt-get", "nft"]
     if not jail_mode:
         required.append("nginx")
     missing = [b for b in required if not shutil.which(b)]
@@ -21031,11 +21437,19 @@ def doctor_checks(st: dict) -> list[dict]:
     # （openrc 的 supervise-daemon 只在还没迁移的机器上存在，不再作为检查依据）
     wd_pid = read_text("/run/dsh-mu-watchdog.pid") or ""
     wd_alive = bool(wd_pid.strip()) and os.path.exists(f"/proc/{wd_pid.strip()}")
+    wd_via_systemd = False
+    if not wd_alive and init_is_systemd():
+        res_wd = run(["systemctl", "is-active", "dsh-mu-watchdog.service"],
+                     check=False, capture=True)
+        wd_alive = (res_wd.stdout or "").strip() == "active"
+        wd_via_systemd = wd_alive
     platform_inst = [n for n in sorted(st["instances"])
                      if instance_supervisor_mode(st, n) == "platform"]
     if wd_alive:
         add("instance supervision", DOCTOR_PASS,
-            f"watchdog 在跑（pid {wd_pid.strip()}）；{len(platform_inst)} 个平台直管实例由它兜底拉起")
+            ("watchdog 在跑（systemd unit active）" if wd_via_systemd
+             else f"watchdog 在跑（pid {wd_pid.strip()}）")
+            + f"；{len(platform_inst)} 个平台直管实例由它兜底拉起")
     elif platform_inst:
         add("instance supervision", DOCTOR_WARN,
             f"watchdog 不在跑，{len(platform_inst)} 个平台直管实例崩溃后不会自动拉起",
@@ -21059,14 +21473,23 @@ def doctor_checks(st: dict) -> list[dict]:
     # Losing that link (an `apk del` that removed the runlevel entry, a manual
     # rc-update, a restored /etc) is invisible to the runtime checks above until
     # the next reboot - so check the registration itself.
-    boot_links = glob.glob("/etc/runlevels/boot/*")
-    registered = any(os.path.basename(p) == "dsh-mu-cgroup" for p in boot_links)
-    if os.path.exists("/etc/init.d/dsh-mu-cgroup") and registered:
-        add("cgroup service at boot", DOCTOR_PASS, "dsh-mu-cgroup registered in the boot runlevel")
+    if init_is_systemd():
+        res_boot = run(["systemctl", "is-enabled", "dsh-mu-cgroup.service"],
+                       check=False, capture=True)
+        registered = (res_boot.stdout or "").strip() in ("enabled", "enabled-runtime")
+        exists_boot = os.path.exists(systemd_unit_path("dsh-mu-cgroup"))
+    else:
+        boot_links = glob.glob("/etc/runlevels/boot/*")
+        registered = any(os.path.basename(p) == "dsh-mu-cgroup" for p in boot_links)
+        exists_boot = os.path.exists("/etc/init.d/dsh-mu-cgroup")
+    if exists_boot and registered:
+        add("cgroup service at boot", DOCTOR_PASS,
+            "dsh-mu-cgroup enabled for boot (systemd)" if init_is_systemd()
+            else "dsh-mu-cgroup registered in the boot runlevel")
     else:
         add("cgroup service at boot", DOCTOR_WARN,
-            "dsh-mu-cgroup is not registered for boot"
-            if os.path.exists("/etc/init.d/dsh-mu-cgroup") else "dsh-mu-cgroup service is missing",
+            "dsh-mu-cgroup is not enabled for boot"
+            if exists_boot else "dsh-mu-cgroup service is missing",
             "dsh-muctl doctor --fix   # rewrites and re-registers the delegation service")
 
     delegated = (read_text("/sys/fs/cgroup/dsh-mu/cgroup.subtree_control") or "").split()
@@ -21597,6 +22020,21 @@ def doctor_checks(st: dict) -> list[dict]:
     if not owners:
         add("admin port owner", DOCTOR_FAIL, f"nobody is listening on {admin_port()}",
             "dsh-muctl sync")
+    elif init_is_systemd():
+        active = run(["systemctl", "is-active", "dsh-mud.service"],
+                     check=False, capture=True)
+        stale = admin_code_stale(admin_port())
+        if stale:
+            add("admin port owner", DOCTOR_FAIL,
+                f"port {admin_port()} 被旧代码进程 {owners} 占用（早于当前 dsh-mud）",
+                "dsh-muctl sync")
+        elif (active.stdout or "").strip() == "active":
+            add("admin port owner", DOCTOR_PASS,
+                f"pid {owners[0]} is managed by systemd (dsh-mud.service)")
+        else:
+            add("admin port owner", DOCTOR_WARN,
+                f"port {admin_port()} 由 pid {owners[0]} 提供服务，但不是 systemd dsh-mud.service 的进程",
+                "dsh-muctl sync")
     elif owners and not set(owners) <= children:
         # 关键判据是"跑的是不是当前代码"；supervise 纳管与否是次要问题。
         # 升级时 openrc 起不来会由 ensure_admin_fresh 直接拉起（当前代码），
@@ -21799,6 +22237,12 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--cpu")
     a.add_argument("--mem")
     a.add_argument("--pids")
+    a.add_argument("--cpu-cores", dest="cpu_cores",
+                   help="CPU 核数（如 0.5 / 2）或 max=不限")
+    a.add_argument("--mem-mb", dest="mem_mb",
+                   help="内存（MB，可写 512M/2G）或 max=不限")
+    a.add_argument("--pids-num", dest="pids_num",
+                   help="进程数上限或 max=不限")
     a.add_argument("--port", type=int)
     a.add_argument("--start", action="store_true", help="(deprecated: starting is the default)")
     a.add_argument("--no-start", dest="no_start", action="store_true",
@@ -22100,8 +22544,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("upgrade",
                         help="install an apk: preflight → snapshot → install → verify → rollback")
-    sp.add_argument("apk")
-    sp.add_argument("--previous", default="", help="apk to roll back to (default: newest sibling)")
+    sp.add_argument("apk", metavar="package",
+                    help=".apk (Alpine) or .deb (Debian) package to install")
+    sp.add_argument("--previous", default="",
+                    help="package to roll back to (default: newest sibling of the same type)")
     sp.add_argument("--snapshot", default="", help="where to write the state snapshot")
     sp.add_argument("--min-free-gb", type=float, default=2.0)
     sp.add_argument("--verify-timeout", type=float, default=120.0)

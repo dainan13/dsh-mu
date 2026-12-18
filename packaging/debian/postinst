@@ -1,0 +1,33 @@
+#!/bin/sh
+# Debian postinst: print the next steps (same as the Alpine package), and on an
+# existing deployment sync config and let the platform daemons pick up new code.
+set -e
+cat <<'TXT'
+
+  dsh-mu is installed. Next steps on this machine:
+
+    1) dsh-muctl doctor          # prerequisite checks
+    2) dsh-muctl install         # packages, DSH runtime, jail template, services
+       ... which prints a one-time admin password
+    3) open http://<this-host>/   and log in, then visit /admin/
+
+  Configuration lives in /etc/dsh-mu/dsh-mu.conf (secrets: secret.key, admin.token).
+  Instance data lives in /var/lib/dsh-mu; removing the package never removes either directory.
+
+TXT
+if [ -f /etc/dsh-mu/dsh-mu.conf ] && command -v dsh-muctl >/dev/null 2>&1; then
+	# Mirror the Alpine post-upgrade hook: sync first (writes the systemd units),
+	# then restart the long-lived services after dpkg has finished.
+	mkdir -p /var/log/dsh-mu 2>/dev/null || true
+	/usr/local/sbin/dsh-muctl sync >>/var/log/dsh-mu/deb-hook.log 2>&1 || true
+	if command -v systemctl >/dev/null 2>&1; then
+		systemctl daemon-reload >/dev/null 2>&1 || true
+		setsid sh -c 'sleep 5
+			for svc in dsh-mud dsh-mu-gateway dsh-mu-watchdog; do
+				systemctl try-restart "$svc.service" >/dev/null 2>&1 || true
+			done' >/dev/null 2>&1 &
+	fi
+fi
+mkdir -p /usr/local/lib/dsh-mu 2>/dev/null || true
+: > /usr/local/lib/dsh-mu/.installed_at 2>/dev/null || true
+exit 0

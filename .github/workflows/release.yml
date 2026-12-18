@@ -18,16 +18,17 @@ name: release
 #     tag created by path 2 does not start a second copy of this job.
 #   * The workflow refuses to reuse an existing tag.
 #
-# Every release carries THREE assets:
-#   dsh-mu.apk            <- stable name; this is what /releases/latest/download/ needs
-#   dsh-mu-X.Y.Z-r0.apk   <- same bytes, versioned name (pin/archive)
-#   SHA256SUMS            <- checksums for both
+# Every release carries these assets:
+#   dsh-mu.apk / dsh-mu-X.Y.Z-r0.apk          Alpine package (stable + versioned)
+#   dsh-mu.deb / dsh-mu_X.Y.Z-0_all.deb       Debian 13 package (stable + versioned)
+#   SHA256SUMS                                checksums for all four
 #
 # About "latest": GitHub defines it as the most recent release that is neither a
 # draft nor a prerelease. So this workflow never sets those flags for tag pushes,
-# asks for make_latest, and keeps the asset name stable - that is exactly what makes
+# asks for make_latest, and keeps the asset names stable - that is exactly what makes
 #   wget -O dsh-mu.apk https://github.com/<owner>/<repo>/releases/latest/download/dsh-mu.apk
-# a permanent, never-changing URL.
+#   wget -O dsh-mu.deb https://github.com/<owner>/<repo>/releases/latest/download/dsh-mu.deb
+# permanent, never-changing URLs.
 
 on:
   push:
@@ -169,6 +170,32 @@ jobs:
             apk info dsh-mu | head -2
           '
 
+      # Debian 13 (trixie) host package. The build step runs on the Ubuntu runner
+      # (dpkg-deb is available); installation is verified in a clean Debian container.
+      - name: Build the .deb
+        run: |
+          set -eu
+          sh packaging/make-deb.sh --version "${{ steps.v.outputs.version }}"
+
+      - name: Install it in a clean Debian 13 (the real user path)
+        run: |
+          set -eu
+          V="${{ steps.v.outputs.version }}"
+          docker run --rm -v "$PWD/dist:/dist:ro" debian:13 sh -c '
+            set -eu
+            apt-get update -qq
+            cd /dist
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              "./dsh-mu_'"$V"'-0_all.deb" >/dev/null
+            test -x /usr/local/sbin/dsh-muctl
+            test -x /usr/local/sbin/dsh-mud
+            test -x /usr/local/sbin/dsh-mu-jail
+            test -f /usr/local/lib/dsh-mu/admin/index.html
+            test -f /usr/local/lib/dsh-mu/tests/regression.sh
+            dsh-muctl --version
+            dpkg -s dsh-mu | head -2
+          '
+
       - name: Prepare assets (stable name is what makes /releases/latest work)
         run: |
           set -eu
@@ -176,7 +203,10 @@ jobs:
           mkdir -p release
           cp "dist/dsh-mu-${V}-r0.apk" "release/dsh-mu-${V}-r0.apk"
           cp "dist/dsh-mu-${V}-r0.apk" "release/dsh-mu.apk"
-          ( cd release && sha256sum "dsh-mu-${V}-r0.apk" dsh-mu.apk > SHA256SUMS )
+          cp "dist/dsh-mu_${V}-0_all.deb" "release/dsh-mu_${V}-0_all.deb"
+          cp "dist/dsh-mu_${V}-0_all.deb" "release/dsh-mu.deb"
+          ( cd release && sha256sum "dsh-mu-${V}-r0.apk" dsh-mu.apk \
+              "dsh-mu_${V}-0_all.deb" dsh-mu.deb > SHA256SUMS )
           cat release/SHA256SUMS
 
       - name: Release notes from CHANGELOG
@@ -242,6 +272,24 @@ jobs:
           dsh-muctl install
           ```
 
+          ### Install (Debian 13 / trixie, systemd)
+
+          ```sh
+          cd /tmp
+          wget -O dsh-mu.deb \
+            https://github.com/${{ github.repository }}/releases/latest/download/dsh-mu.deb
+          apt install ./dsh-mu.deb
+          ```
+
+          Then create the platform (see README -> installation):
+
+          ```sh
+          dsh-muctl install
+          ```
+
+          > The Debian package supports Debian 13 (systemd) hosts; the instances and
+          > the gateway still use the Alpine jail template built by `dsh-muctl install`.
+
           > The URL above always resolves to the newest release and always points at
           > the same asset name (`dsh-mu.apk`), so it can be scripted as-is.
           > Verify the download against `SHA256SUMS` if you mirror the package.
@@ -283,6 +331,8 @@ jobs:
           files: |
             release/dsh-mu.apk
             release/dsh-mu-${{ steps.v.outputs.version }}-r0.apk
+            release/dsh-mu.deb
+            release/dsh-mu_${{ steps.v.outputs.version }}-0_all.deb
             release/SHA256SUMS
           draft: false
           prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || false }}
