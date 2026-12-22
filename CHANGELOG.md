@@ -3,6 +3,30 @@
      不要写机器名/IP/客户信息/验证数字/日志路径。
      判断方法：这句话换成任何一台机器还成立吗？不成立就不写在这里。 -->
 
+## 1.9.377（阶段 2：多 key 轮转 + 套餐代理）
+
+- 模型套餐支持多把 API key：套餐凭据从单 key 文件扩展为 0600 的 key 池；旧套餐
+  的单 key 自动保留为第一把 key，单 key 套餐行为不变。
+- 选 key 策略：同一会话优先粘性使用同一把 key（优先采用 DSH/OpenCode 的对话 session
+  标识，缺失时回落为实例/路由级标识）；新会话按权重轮询；权重 1–100。
+- 失败退避：401/403 冷却 10 分钟；429 按 30 秒起指数退避（最长 30 分钟，尊重
+  `Retry-After`）；5xx 连续 3 次冷却 1 分钟；成功请求清零失败计数；全部 key 冷却时
+  返回带有 `Retry-After` 的 503。
+- 管理面板新增「多 key」：脱敏列表、增删、启停、调整权重、测活、清除冷却并显示
+  剩余冷却时间；套餐列表显示 key 数量。测活优先使用 provider 的模型列表接口。
+- 审计与用量：管理操作记入审计；自动换 key 记录 `key.fail` / `key.switch` 事件和
+  审计（原因、状态码、从哪把 key 换到哪把 key，不记录 key 本体）；`usage` 增加
+  `key_id`，可按套餐与 key 归类请求。
+- **套餐级 HTTP 代理**：套餐可配置 `proxy: {url, no_proxy}`（管理页「套餐设置」）；
+  模型请求经网关的 Lua 转发器走代理，支持 HTTP 目标与 HTTPS 目标的 HTTP CONNECT，
+  使用 `lua-resty-http` 流式转发（SSE 不整包缓冲）；代理 URL 可带 `user:pass@`。
+  代理同样用于套餐的 key 测活 / 模型探测；`no_proxy` 支持域名后缀列表（不支持 SOCKS）。
+- 网关在 jail 内通过挂载的 RESP unix socket 读取凭据，凭据服务不可达时保留最近一次
+  成功路由；路由快照缓存缩短为 5 秒，使 key 启停/新增更快生效。
+- 网关主配置信任系统 CA 供 Lua HTTPS 握手使用；`sync` 会重渲染 jail 配置使新增的
+  转发 location/配置在升级后生效。
+- 文档：docs/23 更新 key_id；docs/26 标记阶段 2 完成；VERSION/APKBUILD = 1.9.377。
+
 ## 1.9.376（Debian 13 宿主支持：.deb 包 + systemd 服务）
 
 - 新增 Debian 宿主发布：`packaging/make-deb.sh` 生成

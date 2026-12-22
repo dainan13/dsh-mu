@@ -126,6 +126,14 @@ def _handle_resp_command(args):
             if key == "ver":
                 row = db.execute("SELECT v FROM kv WHERE k='credential_version'").fetchone()
                 return _resp_bulk(str(row["v"] if row else "1").encode())
+            if key.startswith("key:"):
+                # relay asks for one key per request: the dsh-mud side owns the
+                # session-sticky / weighted-round-robin decision and its health state.
+                parts = key[4:].split(":", 2)
+                if len(parts) != 3:
+                    return _resp_err("key lookup needs plan:route:session")
+                picked = mu.select_plan_key(parts[0], parts[1], parts[2])
+                return _resp_bulk(json.dumps(picked, ensure_ascii=False).encode())
             if key.startswith("tok:"):
                 token = key[4:]
                 salt = mu.install_salt(db)
@@ -816,6 +824,12 @@ ROUTES: list[tuple[str, re.Pattern, str]] = [
     ("DELETE", re.compile(r"^/api/runtimes/([\w.-]+)$"), "runtime_delete"),
     ("GET", re.compile(r"^/api/usage$"), "usage_view"),
     ("GET", re.compile(r"^/api/plans$"), "plan_list"),
+    ("GET", re.compile(r"^/api/plans/([\w.-]+)/keys$"), "plan_keys_list"),
+    ("POST", re.compile(r"^/api/plans/([\w.-]+)/keys$"), "plan_key_add"),
+    ("PATCH", re.compile(r"^/api/plans/([\w.-]+)/keys/([\w.-]+)$"), "plan_key_update"),
+    ("DELETE", re.compile(r"^/api/plans/([\w.-]+)/keys/([\w.-]+)$"), "plan_key_delete"),
+    ("POST", re.compile(r"^/api/plans/([\w.-]+)/keys/([\w.-]+)/(test|reset)$"),
+     "plan_key_action"),
     ("POST", re.compile(r"^/api/plans$"), "plan_add"),
     ("POST", re.compile(r"^/api/plans/([\w.-]+)/(enable|disable|default|hide|show|order)$"),
      "plan_action"),
@@ -867,7 +881,8 @@ MUTATING = {"auth_verify", "instance_ensure", "provider_save", "provider_delete"
             "mount_list", "mount_save", "mount_delete",
             "template_list", "template_import",
             "default_chain_get", "default_chain_set",
-            "plan_key", "user_default_clear", "user_defaults_clear_all",
+            "plan_key", "plan_key_add", "plan_key_update", "plan_key_delete",
+            "plan_key_action", "user_default_clear", "user_defaults_clear_all",
             "egress_get", "egress_set", "plugin_policy_get", "plugin_policy_set",
             "runtime_install", "runtime_activate", "runtime_delete",
             "runtime_download", "runtime_set_default", "runtime_assign",
@@ -1377,7 +1392,8 @@ class Handler(BaseHTTPRequestHandler):
                 audit(actor, name, match.group(1) if match.groups() else "",
                       {"status": status, "method": method, "path": path,
                        "body": {k: v for k, v in body.items()
-                                if "password" not in k and "api_key" not in k}},
+                                if "password" not in k and "api_key" not in k
+                                and k not in ("key", "value", "key_file", "proxy")}},
                       self.client_address[0])
             self.log_message("%s %s -> %s (%dms) actor=%s", method, path, status,
                              int((time.time() - started) * 1000), actor or "-")
@@ -1755,7 +1771,8 @@ class Handler(BaseHTTPRequestHandler):
             if action == "delete":
                 if pid == mu.DEFAULT_PLAN_ID:
                     return 400, {"error": "the built-in fallback plan cannot be deleted"}
-                for path in (f"{mu.PLANS_DIR}/{pid}.json", mu.plan_key_path(pid)):
+                for path in (f"{mu.PLANS_DIR}/{pid}.json", mu.plan_key_path(pid),
+                             mu.plan_keys_path(pid)):
                     with contextlib.suppress(OSError):
                         os.unlink(path)
                 mu.sync_all(st)
@@ -2096,6 +2113,82 @@ class Handler(BaseHTTPRequestHandler):
             mu.sync_all(mu.load_state())
             return 200, {"ok": True, "restart_required": True, "targets": targets,
                          "note": "restart the affected instances to apply"}
+        if name in ("plan_keys_list", "plan_key_add", "plan_key_update",
+                    "plan_key_delete", "plan_key_action"):
+            pid = groups[0]
+            plan = mu.load_plan(pid)
+            if not plan:
+                return 404, {"error": "no such plan", "id": pid}
+            if name == "plan_keys_list":
+                return 200, {"plan": pid, "keys": mu.plan_keys_view(plan),
+                             "has_key": bool(mu.plan_key(plan))}
+            applied = None
+            if name == "plan_key_add":
+                value = str(body.get("key") or "").strip()
+                if not value:
+                    return 400, {"error": "key is required"}
+                try:
+                    row = mu.plan_key_add(plan, value,
+                                          label=str(body.get("label") or ""),
+                                          weight=body.get("weight", 1),
+                                          enabled=bool(body.get("enabled", True)))
+                except ValueError as exc:
+                    return 400, {"error": str(exc)}
+                mu.save_plan(plan)
+                applied = apply_plan_change(mu, mu.load_state(), mu.load_plan(pid))
+                out = {"ok": True, "id": pid, "key": {
+                    "id": row.get("id"), "masked": mu.plan_key_mask(row.get("value") or "")},
+                    "keys": mu.plan_keys_view(mu.load_plan(pid) or plan)}
+            elif name == "plan_key_update":
+                kid = groups[1]
+                changes = {k: body[k] for k in ("label", "weight", "enabled", "value")
+                           if k in body}
+                if "value" in changes and not str(changes.get("value") or "").strip():
+                    changes.pop("value", None)
+                try:
+                    mu.plan_key_update(plan, kid, changes)
+                except KeyError:
+                    return 404, {"error": "no such key", "id": kid}
+                mu.save_plan(plan)
+                applied = apply_plan_change(mu, mu.load_state(), mu.load_plan(pid))
+                out = {"ok": True, "id": pid,
+                       "keys": mu.plan_keys_view(mu.load_plan(pid) or plan)}
+            elif name == "plan_key_delete":
+                kid = groups[1]
+                if not mu.plan_key_delete(plan, kid):
+                    return 404, {"error": "no such key", "id": kid}
+                mu.save_plan(plan)
+                applied = apply_plan_change(mu, mu.load_state(), mu.load_plan(pid))
+                out = {"ok": True, "id": pid,
+                       "keys": mu.plan_keys_view(mu.load_plan(pid) or plan)}
+            else:
+                kid, action = groups[1], groups[2]
+                if action == "test":
+                    res = mu.plan_key_test(plan, kid)
+                    return 200, res
+                # reset: clear cooldown + consecutive failures for one key
+                try:
+                    db = mu.state_db_connect()
+                    try:
+                        db.execute("UPDATE plan_key_state SET cooldown_until=0, fails=0,"
+                                   " updated_at=? WHERE plan_id=? AND key_id=?",
+                                   (int(time.time()), pid, kid))
+                        db.execute("DELETE FROM plan_key_affinity WHERE plan_id=? AND key_id=?",
+                                   (pid, kid))
+                        db.commit()
+                    finally:
+                        db.close()
+                except Exception as exc:  # noqa: BLE001
+                    return 500, {"error": str(exc)}
+                out = {"ok": True, "id": pid, "key_id": kid,
+                       "keys": mu.plan_keys_view(plan)}
+            _RELAY_DOC["at"] = 0.0
+            _RELAY_DOC["doc"] = None
+            if isinstance(applied, dict):
+                out.update(applied)
+            else:
+                out["restart_required"] = False
+            return 200, out
         if name in ("plan_probe", "plan_usage", "plan_models", "plan_key"):
             pid = groups[0]
             plan = mu.load_plan(pid)
@@ -2106,13 +2199,22 @@ class Handler(BaseHTTPRequestHandler):
                 params = {str(k): str(v) for k, v in (body.get("params") or {}).items()
                           if str(v).strip()}
                 base_override = str(body.get("base_url") or "").strip()
+                proxy_given = "proxy" in body
+                proxy = {}
+                if proxy_given:
+                    try:
+                        proxy = mu.normalize_plan_proxy(body.get("proxy"))
+                    except ValueError as exc:
+                        return 400, {"error": str(exc)}
                 if params or base_override:
                     # 只补高级项（不换 key）也要能保存 ✓
                     with contextlib.suppress(Exception):
                         mu.provider_set_params(plan.get("provider") or "", params,
                                                base_url=base_override)
-                if not key and not (params or base_override):
-                    return 400, {"error": "key 与高级项不能同时为空"}
+                if not key and not (params or base_override) and not proxy_given:
+                    return 400, {"error": "key、代理与高级项不能同时为空"}
+                if proxy_given:
+                    plan["proxy"] = proxy
                 # save_plan 只有在收到 key= 实参时才写凭据文件；之前这里把 key 塞进 plan
                 # dict 再调用 save_plan(plan)，凭据文件从未更新 —— 所以"换了 key 还能用"。
                 if key:
@@ -2133,8 +2235,8 @@ class Handler(BaseHTTPRequestHandler):
                 extra = applied if isinstance(applied, dict) else {"restarted": applied}
                 extra = dict(extra)
                 extra["restart_required"] = False
-                return 200, {"ok": True, "id": pid, "rotated": True,
-                             "tail": key[-4:], **extra}
+                return 200, {"ok": True, "id": pid, "rotated": bool(key),
+                             "tail": key[-4:], "proxy": mu.plan_proxy(plan), **extra}
             if name == "plan_probe":
                 res = mu.plan_probe_models(plan)
                 if not res.get("ok"):
@@ -2487,12 +2589,14 @@ class Handler(BaseHTTPRequestHandler):
                              "probed_at": plan.get("probed_at") or 0,
                              "last_probe": plan.get("last_probe") or {},
                              "effective_models": mu.plan_effective_models(plan),
-                             "has_key": bool(plan.get("has_key")),
+                             "has_key": bool(mu.plan_key(plan)),
+                             "key_count": len(mu.plan_key_entries(plan)),
                              # 该 provider 本来就不需要 key（如 kilo 免费额度）→ 页面显示「无需」
                              "key_required": str(plan.get("provider") or "") not in keyless_providers(),
                              # 探测（自动检测可用模型）需要 provider 包声明 discover
                              "discover": bool((mu.plan_package(plan) or {}).get("discover")),
-                             "default_model": plan.get("default_model") or ""})
+                             "default_model": plan.get("default_model") or "",
+                             "proxy": mu.plan_proxy(plan)})
             sp = mu.search_plan(st)
             return 200, {"plans": rows, "default": st["config"].get("default_plan") or "",
                          "search_plan": ({"id": sp["id"], "name": sp.get("name"),
@@ -2587,7 +2691,8 @@ class Handler(BaseHTTPRequestHandler):
                              "detail": "disable it instead; it remains the last resort for "
                                        "users who have no other plan"}
             gone = mu.load_plan(pid) or {"owner": "*", "visible_to": ["*"]}
-            for path in (f"{mu.PLANS_DIR}/{pid}.json", mu.plan_key_path(pid)):
+            for path in (f"{mu.PLANS_DIR}/{pid}.json", mu.plan_key_path(pid),
+                         mu.plan_keys_path(pid)):
                 with contextlib.suppress(OSError):
                     os.unlink(path)
             if str(st["config"].get("default_plan") or "") == pid:

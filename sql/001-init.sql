@@ -46,6 +46,27 @@ CREATE TABLE IF NOT EXISTS routes (
   PRIMARY KEY (token, route)
 );
 
+-- ── 多密钥：健康状态与对话亲和（key 本体在 /etc/dsh-mu/plans/<id>.keys.json）
+CREATE TABLE IF NOT EXISTS plan_key_state (
+  plan_id        TEXT NOT NULL,
+  key_id         TEXT NOT NULL,
+  cooldown_until INTEGER NOT NULL DEFAULT 0,
+  fails          INTEGER NOT NULL DEFAULT 0,
+  last_used_at   INTEGER NOT NULL DEFAULT 0,
+  last_status    INTEGER NOT NULL DEFAULT 0,
+  last_error     TEXT NOT NULL DEFAULT '',
+  updated_at     INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (plan_id, key_id)
+);
+CREATE TABLE IF NOT EXISTS plan_key_affinity (
+  plan_id      TEXT NOT NULL,
+  route        TEXT NOT NULL,
+  session_hash TEXT NOT NULL,
+  key_id       TEXT NOT NULL,
+  expires_at   INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (plan_id, route, session_hash)
+);
+
 -- ── 单行状态：凭据版本号，网关缓存靠它失效（改 key 后 ≤1 个请求生效）
 CREATE TABLE IF NOT EXISTS kv (
   k TEXT PRIMARY KEY,
@@ -63,6 +84,7 @@ CREATE TABLE IF NOT EXISTS usage (
   source            TEXT NOT NULL DEFAULT 'relay', -- relay | relay_partial | gateway_log | client
   aborted           INTEGER NOT NULL DEFAULT 0,    -- 1 = 只有 begin 没有 end（中断/超时）
   token_id          TEXT NOT NULL DEFAULT '',      -- ↦ tokens.token_id（**不是 token 本体**）
+  key_id            TEXT NOT NULL DEFAULT '',      -- 多 key 套餐实际使用的 key id（脱敏 id）
   session_id        TEXT NOT NULL DEFAULT '',      -- ↦ sessions.id（"一次会话里用了多少"）
   user              TEXT NOT NULL DEFAULT '',
   instance          TEXT NOT NULL DEFAULT '',

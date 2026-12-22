@@ -4380,7 +4380,7 @@ GATEWAY_SERVICE = "/etc/init.d/dsh-mu-gateway"
 GATEWAY_CONF_IN_JAIL = "/etc/dsh-mu-gateway"
 GATEWAY_TLS_IN_JAIL = "/etc/dsh-mu-gateway-tls"
 GATEWAY_PACKAGES = ["openresty", "lua-resty-string", "lua-resty-hmac",
-                    "lua-resty-openssl", "lua-resty-core",
+                    "lua-resty-openssl", "lua-resty-core", "lua-resty-http",
                     # The shared DSH runtime is installed *inside* this jail, so the
                     # host needs no node at all; instances bind-mount it read-only.
                     "nodejs", "npm", "pnpm"]
@@ -4408,6 +4408,9 @@ http {
     keepalive_timeout  65;
     client_max_body_size 512m;
     proxy_read_timeout   3600s;
+    # lua-resty-http cosocket TLS verification uses this store (plan proxies).
+    lua_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+    lua_ssl_verify_depth 3;
     proxy_send_timeout   3600s;
 
     include            @CONF_DIR@/conf.d/*.conf;
@@ -4580,9 +4583,28 @@ DSH_RUNTIME_DIR={paths['rootfs']}/nonexistent
     return GATEWAY_CONF if not changed else GATEWAY_CONF + ":changed"
 
 
+def ensure_gateway_http_library(paths: dict | None = None) -> None:
+    """Best-effort install of lua-resty-http into an existing gateway rootfs.
+
+    New gateway templates already include it (GATEWAY_PACKAGES), but an upgrade
+    keeps the old rootfs. Plan proxies need resty.http; install it once in place.
+    """
+    paths = paths or gateway_paths()
+    rootfs = paths.get("rootfs") if isinstance(paths, dict) else None
+    if not rootfs or not os.path.exists(f"{rootfs}/usr/sbin/nginx"):
+        return
+    if os.path.exists(f"{rootfs}/usr/share/lua/common/resty/http.lua"):
+        return
+    with contextlib.suppress(Exception):
+        info("installing lua-resty-http into the gateway rootfs ...")
+        run(["chroot", rootfs, "apk", "add", "--no-cache", "lua-resty-http"],
+            check=False)
+
+
 def render_gateway_jail_conf_files(cfg: dict, port: int | None = None) -> dict:
     """Write the whole nginx configuration into the jail's volume."""
     paths = gateway_paths()
+    ensure_gateway_http_library(paths)
     port = int(port or cfg.get("gateway_listen", 80))
     jail_cfg = {**cfg, "gateway_listen": port,
                 "nginx_conf_d_dir": f"{paths['conf']}/conf.d",
@@ -4594,6 +4616,11 @@ def render_gateway_jail_conf_files(cfg: dict, port: int | None = None) -> dict:
         if (read_text(path) or "") != text:
             changed.append(os.path.basename(path))
         atomic_write(path, text, mode=0o644)
+    main = GATEWAY_NGINX_MAIN.replace("@CONF_DIR@", GATEWAY_CONF_IN_JAIL)
+    main_path = f"{paths['conf']}/nginx.conf"
+    if (read_text(main_path) or "") != main:
+        changed.append("nginx.conf")
+    atomic_write(main_path, main, mode=0o644)
     if changed and str(cfg.get("gateway_mode") or "jail") == "jail":
         # 结构性改动（新增 location）需要让 master 重新读配置。**不要用 rc-service restart**：
         # jail 里的 nginx 是 master 自己 fork 的，stop 只杀 supervise 的直接子进程 ✗
@@ -4613,9 +4640,6 @@ def render_gateway_jail_conf_files(cfg: dict, port: int | None = None) -> dict:
         else:
             gateway_prepare_start()
             run(["/sbin/rc-service", "dsh-mu-gateway", "start"], check=False)
-    main = GATEWAY_NGINX_MAIN.replace("@CONF_DIR@", GATEWAY_CONF_IN_JAIL)
-    atomic_write(f"{paths['conf']}/nginx.conf", main, mode=0o644)
-
     # Loopback-only relay for model plan traffic: instances send the placeholder and
     # the real provider key is injected here (it never enters an instance jail).
     if relay_enabled(cfg):
@@ -4670,6 +4694,15 @@ server {{
         proxy_send_timeout 3600s;
         chunked_transfer_encoding on;
         gzip off;
+    }}
+
+    # Plan-level HTTP proxy path for model requests. relay.lua dispatches here
+    # with ngx.exec() only when the plan has proxy.url; normal plans never use it.
+    location @dshmu_relay_proxy {{
+        internal;
+        content_by_lua_file {LIB}/lua/relay_proxy.lua;
+        body_filter_by_lua_file {LIB}/lua/relay_usage_filter.lua;
+        log_by_lua_file {LIB}/lua/relay_usage_log.lua;
     }}
 
     # Internal only: the market registry in relay.lua proxies packages we do not ship
@@ -4770,6 +4803,7 @@ def build_gateway_jail(st: dict, force: bool = False, port: int | None = None,
             shutil.rmtree(paths["rootfs"])
         info(f"copying the gateway template -> {paths['rootfs']} ...")
         run(["cp", "-a", TEMPLATE_GATEWAY, paths["rootfs"]])
+    ensure_gateway_http_library(paths)
     sync_gateway_etc()
     rendered = render_gateway_jail_conf_files(cfg, port)
     write_gateway_jail_conf(cfg, port)
@@ -15430,6 +15464,11 @@ def cmd_sync(args):
     for _pid in migrate_provider_packages():
         info(f"provider {_pid}: 缺参数不再禁用，改为可选（调用时会提示）")
     sync_all(st)
+    # Keep the jail's generated nginx fragments current on sync too: a release
+    # may add a location (e.g. the plan-proxy named location) without changing
+    # the host's state, and an old master would otherwise never see it.
+    with contextlib.suppress(Exception):
+        render_gateway_jail_conf_files(st["config"])
     # relay.json / config.json / jail 副本都由 render_gateway 写：
     # 之前 sync 只重渲染视图，改了套餐/换了 key 之后 relay.json 仍是旧的 ✗
     # （实测：新建 cloudflare 套餐后 relay.json 里根本没有这个 route）
@@ -16853,7 +16892,7 @@ def provider_auth_headers(pkg: dict, key: str, instance: str | None = None) -> d
 
 def provider_http_json(method: str, url: str, pkg: dict, key: str, *,
                        body: dict | None = None, instance: str | None = None,
-                       timeout: float = 25.0) -> tuple[int, dict | str]:
+                       timeout: float = 25.0, proxy: dict | None = None) -> tuple[int, dict | str]:
     """One request to the provider; returns (status, parsed-json-or-error-text)."""
     headers = provider_auth_headers(pkg, key, instance)
     headers.setdefault("User-Agent", f"dsh-mu/{VERSION}")
@@ -16862,8 +16901,15 @@ def provider_http_json(method: str, url: str, pkg: dict, key: str, *,
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = None
+    if proxy and proxy.get("url"):
+        host = urlparse(url).hostname or ""
+        if not _no_proxy_match(host, proxy.get("no_proxy") or []):
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({
+                "http": str(proxy["url"]), "https": str(proxy["url"])}))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as res:
+        cm = opener.open(req, timeout=timeout) if opener else urllib.request.urlopen(req, timeout=timeout)
+        with cm as res:
             raw = res.read(2 * 1024 * 1024).decode("utf-8", "replace")
             status = res.status
     except urllib.error.HTTPError as exc:
@@ -16877,12 +16923,14 @@ def provider_http_json(method: str, url: str, pkg: dict, key: str, *,
         return status, raw[:800]
 
 
-def provider_discover(pkg: dict, key: str, instance: str | None = None) -> dict:
+def provider_discover(pkg: dict, key: str, instance: str | None = None,
+                      proxy: dict | None = None) -> dict:
     """Ask the provider for its model list, using the package's `discover` block."""
     disc = pkg.get("discover")
     if not disc:
         return {"ok": False, "error": "this provider has no discover block"}
-    status, payload = provider_http_json("GET", disc["url"], pkg, key, instance=instance)
+    status, payload = provider_http_json("GET", disc["url"], pkg, key, instance=instance,
+                                         proxy=proxy)
     if status != 200 or not isinstance(payload, dict):
         return {"ok": False, "status": status,
                 "error": payload if isinstance(payload, str) else json.dumps(payload)[:300]}
@@ -16950,12 +16998,14 @@ def provider_detect_api(pkg: dict, key: str, model_id: str,
     return None
 
 
-def provider_usage(pkg: dict, key: str, instance: str | None = None) -> dict:
+def provider_usage(pkg: dict, key: str, instance: str | None = None,
+                   proxy: dict | None = None) -> dict:
     """Read the quota windows declared by the package's `usage` block."""
     use = pkg.get("usage")
     if not use:
         return {"ok": False, "error": "this provider has no usage block"}
-    status, payload = provider_http_json("GET", use["url"], pkg, key, instance=instance)
+    status, payload = provider_http_json("GET", use["url"], pkg, key, instance=instance,
+                                         proxy=proxy)
     if status != 200 or not isinstance(payload, dict):
         return {"ok": False, "status": status,
                 "error": payload if isinstance(payload, str) else json.dumps(payload)[:300]}
@@ -17003,7 +17053,7 @@ def list_plans() -> dict[str, dict]:
     except OSError:
         return out
     for name in names:
-        if not name.endswith(".json") or name.endswith(".key.json"):
+        if not name.endswith(".json") or name.endswith((".key.json", ".keys.json")):
             continue
         plan = load_plan(name[:-5])
         if plan:
@@ -17013,6 +17063,448 @@ def list_plans() -> dict[str, dict]:
 
 def plan_key_path(pid: str) -> str:
     return f"{PLANS_DIR}/{pid}.key"
+
+
+def normalize_plan_proxy(value) -> dict:
+    """Validate and normalize a plan-level HTTP proxy: {url, no_proxy}.
+
+    An empty/absent value means no proxy. Only an HTTP forward proxy is supported
+    (HTTPS targets use the proxy's CONNECT method). SOCKS is intentionally rejected
+    rather than silently ignored.
+    """
+    if not value:
+        return {}
+    if isinstance(value, str):
+        value = {"url": value}
+    if not isinstance(value, dict):
+        raise ValueError("proxy must be an object with url/no_proxy")
+    url = str(value.get("url") or "").strip()
+    if not url:
+        return {}
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http",):
+        raise ValueError("proxy.url must start with http:// (HTTPS targets still work via CONNECT)")
+    if not parsed.hostname:
+        raise ValueError("proxy.url needs a host")
+    no_proxy = value.get("no_proxy") or []
+    if isinstance(no_proxy, str):
+        no_proxy = [x.strip() for x in re.split(r"[,\s]+", no_proxy) if x.strip()]
+    elif isinstance(no_proxy, list):
+        no_proxy = [str(x).strip() for x in no_proxy if str(x).strip()]
+    else:
+        raise ValueError("proxy.no_proxy must be a string or a list")
+    return {"url": url, "no_proxy": no_proxy}
+
+
+def plan_proxy(plan: dict) -> dict:
+    try:
+        return normalize_plan_proxy(plan.get("proxy") if isinstance(plan, dict) else None)
+    except ValueError:
+        return {}
+
+
+def _no_proxy_match(host: str, no_proxy) -> bool:
+    host = str(host or "").lower().strip(".")
+    if not host:
+        return False
+    for item in no_proxy or []:
+        suffix = str(item or "").lower().strip()
+        if not suffix:
+            continue
+        if suffix == "*":
+            return True
+        suffix = suffix.split(":", 1)[0].lstrip(".").strip(".")
+        if suffix and (host == suffix or host.endswith("." + suffix)):
+            return True
+    return False
+
+
+PLAN_KEYS_SCHEMA = "dsh-mu.plan-keys/v1"
+KEY_WEIGHT_MAX = 100
+KEY_COOLDOWN_AUTH = 600          # 401/403: 10 minutes
+KEY_COOLDOWN_5XX = 60            # third consecutive 5xx: 1 minute
+KEY_BACKOFF_429_BASE = 30        # 429: 30s, 60s, 120s ... capped
+KEY_BACKOFF_429_MAX = 1800
+KEY_AFFINITY_TTL = 7 * 86400      # conversation-sticky key affinity
+_KEY_SELECT_LOCK = threading.Lock()
+
+
+def plan_keys_path(pid: str) -> str:
+    return f"{PLANS_DIR}/{pid}.keys.json"
+
+
+def _plan_key_clean(item: dict) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+    kid = str(item.get("id") or "").strip()
+    value = str(item.get("value") or "").strip()
+    if not kid:
+        return None
+    try:
+        weight = int(item.get("weight") or 1)
+    except (TypeError, ValueError):
+        weight = 1
+    weight = max(1, min(KEY_WEIGHT_MAX, weight))
+    return {"id": kid, "label": str(item.get("label") or "").strip(),
+            "value": value, "enabled": bool(item.get("enabled", True)),
+            "weight": weight,
+            **({"created_at": int(item.get("created_at") or 0)}
+               if item.get("created_at") else {})}
+
+
+def load_plan_keys_doc(pid: str) -> dict | None:
+    text = read_text(plan_keys_path(pid))
+    if text is None:
+        return None
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def plan_key_entries(plan: dict) -> list[dict]:
+    """All key entries for a plan (sidecar if present, else the legacy .key file)."""
+    pid = str(plan.get("id") or "")
+    if not pid:
+        return []
+    doc = load_plan_keys_doc(pid)
+    if doc is not None:
+        out = []
+        for item in doc.get("keys") or []:
+            clean = _plan_key_clean(item)
+            if clean:
+                out.append(clean)
+        return out
+    legacy = (read_text(plan_key_path(pid)) or "").strip()
+    if legacy:
+        return [{"id": "default", "label": "默认", "value": legacy,
+                 "enabled": True, "weight": 1}]
+    return []
+
+
+def save_plan_keys(plan_or_pid, entries: list[dict]) -> list[dict]:
+    """Write the key sidecar and mirror the primary into the legacy .key file."""
+    pid = (str(plan_or_pid.get("id") or "") if isinstance(plan_or_pid, dict)
+           else str(plan_or_pid))
+    clean = []
+    seen: set[str] = set()
+    for item in entries:
+        row = _plan_key_clean(item)
+        if not row or row["id"] in seen:
+            continue
+        seen.add(row["id"])
+        clean.append(row)
+    if not clean:
+        with contextlib.suppress(OSError):
+            os.unlink(plan_keys_path(pid))
+        with contextlib.suppress(OSError):
+            os.unlink(plan_key_path(pid))
+        return []
+    atomic_write(plan_keys_path(pid),
+                 json.dumps({"schema": PLAN_KEYS_SCHEMA, "keys": clean},
+                            indent=2, ensure_ascii=False, sort_keys=True) + "\n",
+                 mode=0o600)
+    primary = next((k for k in clean if k.get("enabled")), clean[0])
+    atomic_write(plan_key_path(pid), (primary.get("value") or "").strip() + "\n",
+                 mode=0o600)
+    return clean
+
+
+def plan_key_new_id(entries: list[dict]) -> str:
+    have = {str(k.get("id") or "") for k in entries}
+    while True:
+        kid = "k_" + secrets.token_hex(4)
+        if kid not in have:
+            return kid
+
+
+def plan_key_add(plan: dict, key: str, label: str = "",
+                 weight: int = 1, enabled: bool = True) -> dict:
+    value = str(key or "").strip()
+    if not value:
+        raise ValueError("key must not be empty")
+    entries = plan_key_entries(plan)
+    row = {"id": plan_key_new_id(entries), "label": str(label or "").strip(),
+           "value": value, "enabled": bool(enabled), "weight": weight,
+           "created_at": int(time.time())}
+    entries.append(row)
+    saved = save_plan_keys(plan, entries)
+    return next((k for k in saved if k["id"] == row["id"]), row)
+
+
+def plan_key_update(plan: dict, kid: str, changes: dict) -> dict:
+    entries = plan_key_entries(plan)
+    hit = None
+    for item in entries:
+        if str(item.get("id") or "") == str(kid):
+            if "label" in changes:
+                item["label"] = str(changes.get("label") or "").strip()
+            if "weight" in changes:
+                item["weight"] = changes.get("weight")
+            if "enabled" in changes:
+                item["enabled"] = bool(changes.get("enabled"))
+            if changes.get("value"):
+                item["value"] = str(changes["value"]).strip()
+            hit = item
+            break
+    if hit is None:
+        raise KeyError(kid)
+    saved = save_plan_keys(plan, entries)
+    return next((k for k in saved if k["id"] == str(kid)), hit)
+
+
+def plan_key_delete(plan: dict, kid: str) -> bool:
+    entries = plan_key_entries(plan)
+    kept = [k for k in entries if str(k.get("id") or "") != str(kid)]
+    if len(kept) == len(entries):
+        return False
+    save_plan_keys(plan, kept)
+    with contextlib.suppress(Exception):
+        db = state_db_connect()
+        try:
+            db.execute("DELETE FROM plan_key_state WHERE plan_id=? AND key_id=?",
+                       (str(plan.get("id") or ""), str(kid)))
+            db.execute("DELETE FROM plan_key_affinity WHERE plan_id=? AND key_id=?",
+                       (str(plan.get("id") or ""), str(kid)))
+            db.commit()
+        finally:
+            db.close()
+    return True
+
+
+def plan_key_mask(value: str) -> str:
+    raw = str(value or "")
+    if len(raw) <= 8:
+        return "…" + raw[-2:] if raw else ""
+    return raw[:4] + "…" + raw[-4:]
+
+
+def plan_keys_state(plan: dict) -> dict[str, dict]:
+    """Stored per-key health, keyed by key id (empty when the DB isn't readable)."""
+    out: dict[str, dict] = {}
+    with contextlib.suppress(Exception):
+        db = state_db_connect()
+        try:
+            rows = db.execute("SELECT key_id, cooldown_until, fails, last_used_at,"
+                              " last_status, last_error FROM plan_key_state"
+                              " WHERE plan_id=?", (str(plan.get("id") or ""),)).fetchall()
+            for row in rows:
+                out[str(row["key_id"])] = dict(row)
+        finally:
+            db.close()
+    return out
+
+
+def plan_keys_view(plan: dict) -> list[dict]:
+    entries = plan_key_entries(plan)
+    states = plan_keys_state(plan)
+    primary = plan_key(plan)
+    now = int(time.time())
+    out = []
+    for item in entries:
+        st = states.get(item["id"]) or {}
+        cooldown = int(st.get("cooldown_until") or 0)
+        out.append({
+            "id": item["id"], "label": item.get("label") or "",
+            "enabled": bool(item.get("enabled", True)),
+            "weight": int(item.get("weight") or 1),
+            "masked": plan_key_mask(item.get("value") or ""),
+            "is_primary": (item.get("value") or "") == primary,
+            "cooldown_until": cooldown,
+            "cooldown_remaining": max(0, cooldown - now),
+            "fails": int(st.get("fails") or 0),
+            "last_used_at": int(st.get("last_used_at") or 0),
+            "last_status": int(st.get("last_status") or 0),
+            "last_error": str(st.get("last_error") or ""),
+        })
+    return out
+
+
+def _retry_after_seconds(value) -> int:
+    raw = str(value or "").strip()
+    if not raw:
+        return 0
+    if raw.isdigit():
+        return int(raw)
+    with contextlib.suppress(Exception):
+        from email.utils import parsedate_to_datetime
+        return max(0, int(parsedate_to_datetime(raw).timestamp() - time.time()))
+    return 0
+
+
+def record_key_result(plan_id: str, key_id: str, status: int,
+                      retry_after="", db=None) -> None:
+    """Update one key's health from an upstream HTTP status (called after usage:end)."""
+    if not plan_id or not key_id:
+        return
+    own = db is None
+    db = db or state_db_connect()
+    try:
+        now = int(time.time())
+        code = int(status or 0)
+        row = db.execute("SELECT cooldown_until, fails FROM plan_key_state"
+                         " WHERE plan_id=? AND key_id=?", (plan_id, key_id)).fetchone()
+        fails = int(row["fails"]) if row else 0
+        cooldown = int(row["cooldown_until"]) if row else 0
+        err = ""
+        if 200 <= code < 400:
+            fails, cooldown = 0, 0
+        elif code in (401, 403):
+            fails += 1
+            cooldown = max(cooldown, now + KEY_COOLDOWN_AUTH)
+            err = f"HTTP {code}"
+        elif code == 429:
+            fails += 1
+            backoff = min(KEY_BACKOFF_429_BASE * (2 ** (fails - 1)), KEY_BACKOFF_429_MAX)
+            wait = max(backoff, _retry_after_seconds(retry_after))
+            cooldown = max(cooldown, now + wait)
+            err = "HTTP 429"
+        elif code >= 500:
+            fails += 1
+            err = f"HTTP {code}"
+            if fails >= 3:
+                cooldown = max(cooldown, now + KEY_COOLDOWN_5XX)
+                fails = 0
+        else:
+            err = f"HTTP {code}" if code else ""
+        db.execute(
+            "INSERT INTO plan_key_state(plan_id,key_id,cooldown_until,fails,last_used_at,"
+            "last_status,last_error,updated_at) VALUES (?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(plan_id,key_id) DO UPDATE SET"
+            " cooldown_until=excluded.cooldown_until, fails=excluded.fails,"
+            " last_used_at=excluded.last_used_at, last_status=excluded.last_status,"
+            " last_error=excluded.last_error, updated_at=excluded.updated_at",
+            (plan_id, key_id, cooldown, fails, now, code, err[:200], now))
+        db.commit()
+        if code in (401, 403, 429) or code >= 500:
+            with contextlib.suppress(Exception):
+                audit_write("key.fail", target=plan_id,
+                            detail={"key_id": key_id, "status": code,
+                                    "cooldown_until": cooldown},
+                            actor="relay", ip="")
+    finally:
+        if own:
+            db.close()
+
+
+def select_plan_key(plan_id: str, route: str = "", session_hash: str = "") -> dict:
+    """Pick a key for one request: sticky per conversation, weighted on new ones."""
+    plan = load_plan(str(plan_id or ""))
+    if not plan:
+        return {"error": "no such plan"}
+    entries = [k for k in plan_key_entries(plan)
+               if k.get("enabled", True) and k.get("value")]
+    if not entries:
+        return {"error": "no key"}
+    with _KEY_SELECT_LOCK:
+        db = state_db_connect()
+        try:
+            now = int(time.time())
+            rows = db.execute("SELECT key_id, cooldown_until FROM plan_key_state"
+                              " WHERE plan_id=?", (plan_id,)).fetchall()
+            cooldowns = {str(r["key_id"]): int(r["cooldown_until"] or 0) for r in rows}
+            active = [k for k in entries if cooldowns.get(k["id"], 0) <= now]
+            if not active:
+                retry = min((cooldowns.get(k["id"], now) for k in entries), default=now)
+                return {"error": "all_cooling", "retry_after": max(0, int(retry) - now)}
+            old_key_id, switch_reason = "", ""
+            if session_hash:
+                aff = db.execute(
+                    "SELECT key_id, expires_at FROM plan_key_affinity"
+                    " WHERE plan_id=? AND route=? AND session_hash=?",
+                    (plan_id, route, session_hash)).fetchone()
+                if aff and int(aff["expires_at"] or 0) > now:
+                    hit = next((k for k in active if k["id"] == str(aff["key_id"])), None)
+                    if hit:
+                        db.execute("UPDATE plan_key_affinity SET expires_at=?"
+                                   " WHERE plan_id=? AND route=? AND session_hash=?",
+                                   (now + KEY_AFFINITY_TTL, plan_id, route, session_hash))
+                        db.commit()
+                        return {"id": hit["id"], "key": hit["value"]}
+                    old_key_id = str(aff["key_id"] or "")
+                    switch_reason = ("cooldown" if cooldowns.get(old_key_id, 0) > now
+                                     else "disabled_or_missing")
+            total = sum(max(1, int(k.get("weight") or 1)) for k in active)
+            cur_row = db.execute("SELECT v FROM kv WHERE k=?",
+                                 (f"key_rr:{plan_id}",)).fetchone()
+            try:
+                cursor = int(cur_row["v"]) if cur_row else 0
+            except (TypeError, ValueError):
+                cursor = 0
+            pos = cursor % total
+            chosen = active[0]
+            acc = 0
+            for item in active:
+                acc += max(1, int(item.get("weight") or 1))
+                if pos < acc:
+                    chosen = item
+                    break
+            new_cursor = (pos + 1) % total
+            db.execute("INSERT INTO kv(k,v) VALUES (?,?)"
+                       " ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                       (f"key_rr:{plan_id}", str(new_cursor)))
+            if session_hash:
+                db.execute(
+                    "INSERT OR REPLACE INTO plan_key_affinity"
+                    "(plan_id,route,session_hash,key_id,expires_at) VALUES (?,?,?,?,?)",
+                    (plan_id, route, session_hash, chosen["id"], now + KEY_AFFINITY_TTL))
+            db.execute("DELETE FROM plan_key_affinity WHERE expires_at<=?", (now,))
+            db.commit()
+            if old_key_id and old_key_id != chosen["id"]:
+                detail = {"from": old_key_id, "to": chosen["id"],
+                          "route": route, "reason": switch_reason}
+                with contextlib.suppress(Exception):
+                    db.execute("INSERT INTO events(ts,user,kind,target,detail)"
+                               " VALUES (?,?,?,?,?)",
+                               (now, "", "key.switch", plan_id,
+                                json.dumps(detail, ensure_ascii=False)))
+                    db.commit()
+                with contextlib.suppress(Exception):
+                    audit_write("key.switch", target=plan_id, detail=detail,
+                                actor="relay", ip="")
+            return {"id": chosen["id"], "key": chosen["value"]}
+        finally:
+            db.close()
+
+
+def plan_key_test(plan: dict, kid: str) -> dict:
+    """Lightweight liveness check: provider's model-list call when it has discover."""
+    entries = plan_key_entries(plan)
+    item = next((k for k in entries if k["id"] == str(kid)), None)
+    if not item:
+        return {"ok": False, "error": "no such key", "id": str(kid)}
+    pkg = plan_package(plan)
+    if not pkg:
+        return {"ok": False, "error": "plan has no provider package", "id": str(kid)}
+    if not pkg.get("discover"):
+        return {"ok": False, "id": str(kid),
+                "error": "this provider has no discover block (key test unavailable)"}
+    res = provider_discover(pkg, str(item.get("value") or ""),
+                            proxy=plan_proxy(plan))
+    out = {"ok": bool(res.get("ok")), "id": str(kid),
+           "status": res.get("status") or 0,
+           "models": len(res.get("models") or []) if res.get("ok") else 0}
+    if not out["ok"]:
+        out["error"] = str(res.get("error") or "discovery failed")
+    # A manual test must not trigger automatic cooldown; only record the observation.
+    with contextlib.suppress(Exception):
+        db = state_db_connect()
+        try:
+            now = int(time.time())
+            code = int(res.get("status") or 0)
+            err = "" if out["ok"] else str(out.get("error") or "")[:200]
+            db.execute(
+                "INSERT INTO plan_key_state(plan_id,key_id,cooldown_until,fails,last_used_at,"
+                "last_status,last_error,updated_at) VALUES (?,?,0,0,?,?,?,?)"
+                " ON CONFLICT(plan_id,key_id) DO UPDATE SET"
+                " last_status=excluded.last_status, last_error=excluded.last_error,"
+                " updated_at=excluded.updated_at",
+                (str(plan.get("id") or ""), str(kid), now, code, err, now))
+            db.commit()
+        finally:
+            db.close()
+    return out
 
 
 CLOUDFLARE_ACCOUNT_PROVIDERS = ("cloudflare-workers-ai", "cloudflare-ai-gateway")
@@ -17067,23 +17559,39 @@ def save_plan(plan: dict, key: str | None = None) -> dict:
     plan.setdefault("enabled", True)
     plan.setdefault("owner", "*")
     if key is not None:
-        path = plan_key_path(plan["id"])
-        atomic_write(path, key.strip() + "\n", mode=0o600)
-        os.chmod(path, 0o600)
-        plan["has_key"] = bool(key.strip())
+        if os.path.exists(plan_keys_path(plan["id"])):
+            entries = plan_key_entries(plan)
+            if entries:
+                entries[0]["value"] = key.strip()
+                entries[0]["enabled"] = True
+                save_plan_keys(plan, entries)
+            else:
+                save_plan_keys(plan, [{"id": "default", "label": "默认",
+                                       "value": key.strip(), "enabled": True, "weight": 1}])
+        else:
+            path = plan_key_path(plan["id"])
+            atomic_write(path, key.strip() + "\n", mode=0o600)
+            os.chmod(path, 0o600)
         # L2: Cloudflare needs account_id in the URL; derive it from the token when
         # the provider still has it unset (only when the token sees one account).
         if pid:
             with contextlib.suppress(Exception):
                 cloudflare_auto_account(pid, key.strip())
-    plan.setdefault("has_key", os.path.exists(plan_key_path(plan["id"])))
+    plan["has_key"] = bool(plan_key(plan))
     atomic_write(f"{PLANS_DIR}/{plan['id']}.json",
                  json.dumps(plan, indent=2, sort_keys=True) + "\n", mode=0o600)
     return plan
 
 
 def plan_key(plan: dict) -> str:
-    return (read_text(plan_key_path(plan["id"])) or "").strip()
+    entries = plan_key_entries(plan)
+    for item in entries:
+        if item.get("enabled", True) and item.get("value"):
+            return str(item["value"]).strip()
+    for item in entries:
+        if item.get("value"):
+            return str(item["value"]).strip()
+    return ""
 
 
 def plan_order_key(plan: dict):
@@ -17353,6 +17861,10 @@ def relay_document(st: dict) -> dict:
         for plan in sorted(plans_for_user(user),
                            key=lambda p: (str(p.get("name") or p["id"]))):
             key = plan_key(plan)
+            entries = plan_key_entries(plan)
+            multi_key = (len([k for k in entries if k.get("value")]) > 1
+                         and not plan_is_copilot(plan))
+            plan_proxy_cfg = plan_proxy(plan)
             for route in plan_routes(plan, user):
                 if route["route"] in used_routes:
                     continue
@@ -17374,6 +17886,8 @@ def relay_document(st: dict) -> dict:
                     # which is what the Kilo free gateway needs (a bogus value is 401).
                     "auth": "" if keyless else relay_auth_type(route),
                     "key": "" if keyless else key,
+                    "multi_key": bool(multi_key and not keyless),
+                    "proxy": plan_proxy_cfg,
                 }
         # web_search is a platform capability: it always goes through the plan picked
         # by `search_plan()` (hidden plans included), never through the user's own
@@ -17381,6 +17895,9 @@ def relay_document(st: dict) -> dict:
         sp = search_plan(st)
         if sp is not None:
             skey = plan_key(sp)
+            sentries = plan_key_entries(sp)
+            smulti = len([k for k in sentries if k.get("value")]) > 1
+            sproxy = plan_proxy(sp)
             for route in plan_routes(sp, user):
                 if str(route.get("api")) != "anthropic-messages":
                     continue
@@ -17389,6 +17906,8 @@ def relay_document(st: dict) -> dict:
                     "upstream": route["base_url"].rstrip("/"),
                     "auth": relay_auth_type(route),
                     "key": skey,
+                    "multi_key": bool(smulti),
+                    "proxy": sproxy,
                 }
                 break
         if routes:
@@ -17468,6 +17987,7 @@ _DB_ADDITIONS = [
     ("usage", "image_inputs", "INTEGER NOT NULL DEFAULT 0"),
     ("usage", "stop_reason", "TEXT NOT NULL DEFAULT ''"),
     ("usage", "token_id", "TEXT NOT NULL DEFAULT ''"),
+    ("usage", "key_id", "TEXT NOT NULL DEFAULT ''"),
     ("usage", "session_id", "TEXT NOT NULL DEFAULT ''"),
     ("tokens", "id", "TEXT"),
     ("tokens", "token_hash", "TEXT"),
@@ -17666,6 +18186,7 @@ def apply_usage_end(payload: dict, db=None) -> str:
                  "latency_ms", "upstream_ms", "ttft_ms", "attempts", "tool_calls",
                  "image_inputs", "http_status", "bytes_in", "bytes_out")}
         text = {k: str(payload.get(k) or "") for k in ("status", "stop_reason", "source")}
+        key_id = str(payload.get("key_id") or "")
         # provider 一律用 plan 反查（relay 拿不到 ✗）：plan → provider，一次查表 ✓
         prov_from_plan = ""
         plan_id = str(payload.get("plan") or "")
@@ -17691,6 +18212,7 @@ def apply_usage_end(payload: dict, db=None) -> str:
             row = {"request_id": rid, "ts_started": now, "ts": now,
                    "source": text["source"] or "relay_partial",
                    "token_id": rid_tok or str(payload.get("token_id") or ""),
+                   "key_id": key_id,
                    "session_id": str(payload.get("session_id") or ""),
                    "user": rid_user or str(payload.get("user") or ""),
                    "instance": str(payload.get("instance") or ""),
@@ -17713,9 +18235,13 @@ def apply_usage_end(payload: dict, db=None) -> str:
                 if payload.get(k):
                     extra += f", {k}=?"
                     extra_vals.append(str(payload.get(k)))
+            if key_id:
+                extra += ", key_id=?"
+                extra_vals.append(key_id)
             prov = prov_from_plan
             if rid_user:
-                extra, extra_vals = ", user=?, token_id=?", [rid_user, rid_tok]
+                extra += ", user=?, token_id=?"
+                extra_vals.extend([rid_user, rid_tok])
             if prov:
                 extra += ", provider=?"
                 extra_vals.append(prov)
@@ -17723,6 +18249,10 @@ def apply_usage_end(payload: dict, db=None) -> str:
                        (now, *nums.values(), text["status"] or "ok",
                         text["stop_reason"], *extra_vals, rid))
         db.commit()
+        if plan_id and key_id:
+            with contextlib.suppress(Exception):
+                record_key_result(plan_id, key_id, nums.get("http_status", 0),
+                                  payload.get("retry_after") or "", db=db)
         return "ok"
     finally:
         if own:
@@ -17896,7 +18426,7 @@ def plan_probe_models(plan: dict) -> dict:
     key = plan_key(plan)
     if not key:
         return {"ok": False, "error": "plan has no credential (set a key first)"}
-    res = provider_discover(pkg, key)
+    res = provider_discover(pkg, key, proxy=plan_proxy(plan))
     if not res.get("ok"):
         return {"ok": False, "error": res.get("error") or "discovery failed",
                 "status": res.get("status")}
@@ -17941,7 +18471,7 @@ def plan_probe_usage(plan: dict) -> dict:
     key = plan_key(plan)
     if not key:
         return {"ok": False, "error": "plan has no credential (set a key first)"}
-    return provider_usage(pkg, key)
+    return provider_usage(pkg, key, proxy=plan_proxy(plan))
 
 
 def set_plan_models(plan: dict, models: list[str], select_all_available: bool = False,
@@ -19449,7 +19979,7 @@ def cmd_plan(args):
             scope = "团队" if str(plan.get("owner") or "*") == "*" else f"个人:{plan['owner']}"
             mark = " *默认" if pid == default else ""
             print(f"{pid:18} {str(plan.get('name') or ''):24} {plan.get('provider',''):16} "
-                  f"{scope:12} key={'yes' if plan.get('has_key') else 'no':3} "
+                  f"{scope:12} key={'yes' if plan_key(plan) else 'no':3} "
                   f"models={len(plan.get('models') or []) or 'all':4} "
                   f"{'on' if plan.get('enabled', True) else 'off'}{mark}")
         return 0
@@ -19508,6 +20038,8 @@ def cmd_plan(args):
             os.unlink(f"{PLANS_DIR}/{args.id}.json")
         with contextlib.suppress(OSError):
             os.unlink(plan_key_path(args.id))
+        with contextlib.suppress(OSError):
+            os.unlink(plan_keys_path(args.id))
         if str(st["config"].get("default_plan") or "") == args.id:
             st["config"].pop("default_plan", None)
             save_config(st["config"])
@@ -19535,9 +20067,7 @@ def cmd_plan(args):
             key = getpass.getpass(f"credential for plan {args.id}: ").strip()
         if not key:
             die("the credential must not be empty")
-        plan["key"] = key
-        plan["has_key"] = True
-        save_plan(plan)
+        save_plan(plan, key=key)
         sync_all(st)
         info(f"plan {args.id} ({plan.get('name')}): credential rotated "
              f"(…{key[-4:]}); restart the instances that use it")

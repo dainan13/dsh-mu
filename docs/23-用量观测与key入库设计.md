@@ -27,7 +27,7 @@
 | 一次对话大概多重？ | `prompt_tokens` / `completion_tokens` / 是否 `stream` | `usage` |
 | 是不是老失败（体验差）？ | `status`、`http_status`、`latency_ms` | `usage` |
 | 插件/扩展到底有人用吗？ | `events(kind=plugin.use / ext.action)`、`target` | `events` |
-| 多 key 轮换（谁在什么时间用哪把 key） | `token_id`（**脱敏 id，不是 token 本体**） | `usage`、`tokens` |
+| 多 key 轮换（谁在什么时间用哪把 key） | `key_id`（**脱敏 key id，不是 key 本体**）、`token_id` | `usage`、`plan_key_state`、`plan_key_affinity` |
 | "一次会话里用了多少" | `session_id` | `usage`、`sessions` |
 | 用了多久（而不是"发了几次"） | `active_minutes`（有请求的分钟数） | `sessions`、`usage_daily` |
 | 客户端版本分布（谁升了、谁没升） | `client`、`client_version` | `usage`、`sessions` |
@@ -69,6 +69,9 @@ prices（**本期不用**）
 - `usage.plan` / `usage.model` / `usage.provider` 都是**快照**，不 join 实时表 → 套餐改名的历史不丢。
 - `usage_daily` 由 dsh-mud 定期 upsert（每 5 分钟跑增量），查询走它 → 便宜；对账时才扫 `usage`。
 - `events.detail` 只放短文本，明确禁止写 token/key/密码。
+- 1.9.377 起套餐可配置多把 key：key 本体保存在 `plans/<plan>.keys.json`（0600），
+  健康状态/对话亲和存 `plan_key_state` / `plan_key_affinity`；`usage.key_id` 记录该请求
+  实际使用的 key id（不是 key 本体）。旧的 `credentials` 单 key 表仅为兼容保留。
 
 ## 3. Phase A · 身份与凭据入库（不改请求路径）
 

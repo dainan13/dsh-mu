@@ -36,18 +36,31 @@ ngx.var.relay_endpoint = tostring(path)
 -- 历史包袱 relay.json 已退役：文件与库双源是今天"报 API 密钥无效"的根源 ✗
 -- 可用性：把最近一次成功结果留在 shared dict 里（不设过期），库不可达时继续用它，
 --         这样后端重启的几秒不会打断正在进行的模型请求 ✓
-local function db_lookup(token)
+local function db_get(key)
 	local redis = require "resty.redis"
 	local r = redis:new()
 	r:set_timeouts(300, 300, 300)
-	local ok = r:connect("127.0.0.1", 8098)
+	-- The gateway lives in its own network namespace, so the host loopback is
+	-- unreachable there. dsh-mud mounts its RESP socket into the jail for exactly
+	-- this; keep TCP as a fallback for a host-network deployment.
+	local ok = r:connect("unix:/run/dsh-mu/resp.sock")
+	if not ok then ok = r:connect("127.0.0.1", 8098) end
 	if not ok then return nil, "connect failed" end
-	local payload = r:get("tok:" .. token)
+	local payload = r:get(key)
 	r:set_keepalive(1000, 16)
 	if not payload or type(payload) ~= "string" then return nil, "miss" end
 	local decoded_ok, doc2 = pcall(cjson.decode, payload)
 	if not decoded_ok or type(doc2) ~= "table" then return nil, "bad json" end
 	return doc2
+end
+
+local function db_lookup(token)
+	return db_get("tok:" .. token)
+end
+
+local function key_lookup(plan, route, session_hash)
+	return db_get("key:" .. tostring(plan or "") .. ":" .. tostring(route or "")
+		.. ":" .. tostring(session_hash or ""))
 end
 
 -- 后端返回的就是 relay_document 的 token 条目（routes 是 {route: {upstream, auth, key, ...}}）
@@ -71,7 +84,7 @@ do
 		if d then
 			entry = entry_from_db(d)
 			if cache then
-				cache:set(token .. ":fresh", cjson.encode(d), 30)   -- 30s 内复用
+				cache:set(token .. ":fresh", cjson.encode(d), 5)    -- 5s 内复用（套餐 key/路由变更尽快生效）
 				cache:set(token .. ":last", cjson.encode(d), 3600)  -- 库挂了时的兜底
 			end
 		else
@@ -102,14 +115,26 @@ end
 -- 我们按"实例账号 + token"生成一个**稳定**的会话标识（不含 token 本体 ✓ 不是随机 ✗）
 -- 对所有路由都设置一次；不认这个头的上游会忽略它 ✓ 无副作用 ✓
 do
+	local headers = ngx.req.get_headers()
+	local incoming = headers["x-opencode-session"]
+	if type(incoming) == "table" then incoming = incoming[1] end
+	local dsh_session = headers["x-deepseek-harness-session-id"]
+	if type(dsh_session) == "table" then dsh_session = dsh_session[1] end
 	local ident = tostring(entry.user or "") .. "|" .. tostring(route or "") .. "|" .. tostring(entry.plan or "")
 	local sha = require "resty.sha256"
 	local h = sha:new()
 	h:update(ident)
 	local sess = ngx.encode_base64(h:final()):gsub("[^%w]", ""):sub(1, 32)
-	ngx.req.set_header("x-opencode-session", sess)
+	-- A real DSH conversation already carries a conversation-stable header (the
+	-- pi-ai OpenCode wrapper adds it from the DSH session id). Keep it: overwriting
+	-- it with an instance-wide value would collapse every conversation into one
+	-- shared cache lineage. Fall back to the stable generated value for old routes.
+	local conversation = (type(incoming) == "string" and incoming ~= "") and incoming
+		or ((type(dsh_session) == "string" and dsh_session ~= "") and dsh_session or sess)
+	ngx.req.set_header("x-opencode-session", conversation)
 	-- 有些中转站还认这两个（同源语义 ✓ 一起给上 ✓ 不需要就忽略 ✓）
-	ngx.req.set_header("x-session-id", sess)
+	ngx.req.set_header("x-session-id", conversation)
+	ngx.ctx.mu_session_hash = ngx.md5(conversation)
 end
 
 -- ---------------------------------------------------------------- plugin market
@@ -318,6 +343,30 @@ if upstream_str:find("{", 1, true) then
 		.. "当前上游地址：" .. upstream_str)
 end
 local key = tostring(target.key or "")
+local key_id = ""
+if target.multi_key == true then
+	local plan_id = tostring(target.plan or entry.plan or "")
+	local session_hash = ngx.ctx.mu_session_hash or ngx.md5(
+		tostring(entry.user or "") .. "|" .. tostring(route or "") .. "|" .. tostring(entry.plan or ""))
+	local picked, why = key_lookup(plan_id, route, session_hash)
+	if type(picked) == "table" then
+		if picked.error then
+			local ra = tonumber(picked.retry_after or 0) or 0
+			if ra > 0 then ngx.header["Retry-After"] = tostring(ra) end
+			return deny(503, "该套餐没有可用 key（" .. tostring(picked.error)
+				.. "）；请稍后重试或让管理员检查 key 状态")
+		end
+		if type(picked.key) == "string" and picked.key ~= "" then
+			key = picked.key
+			key_id = tostring(picked.id or "")
+		end
+	end
+	if key == "" then
+		ngx.log(ngx.ERR, "dshmu relay: key lookup failed: ", tostring(why or "empty"))
+		return deny(503, "relay route has no available credential")
+	end
+end
+ngx.ctx.mu_key_id = key_id
 -- A keyless route (auth == "") is legitimate: the Kilo free gateway needs no
 -- credential at all, and sending a bogus one is a 401 there. Only a route that
 -- *expects* auth but has no key is an error.
@@ -444,6 +493,7 @@ ngx.var.relay_instance = tostring(entry.instance or "")
 -- 只在这里记"维度"；token 数在 body_filter 里扫，最终在 log 阶段异步推给 dsh-mud。
 -- usage_source=off 时整段跳过（出问题一条配置关掉，不影响请求）。
 local usage_ok, usage = pcall(dofile, "/usr/local/lib/dsh-mu/lua/relay_usage.lua")
+local usage_ctx
 if usage_ok and usage then
 	do
 		local sha = require "resty.sha256"
@@ -468,7 +518,7 @@ if usage_ok and usage then
 				if m and m ~= "" then body_model = m end
 			end
 		end
-		usage.begin({
+		usage_ctx = {
 			request_id = ngx.var.request_id or (ngx.now() .. "-" .. tostring(ngx.var.connection)),
 			user = "",                       -- 由 dsh-mud 按 token 反查（不信任客户端）
 			token = token,                   -- 只给 dsh-mud 查表用 ✓ **任何记录/日志都不写** ✗
@@ -486,8 +536,60 @@ if usage_ok and usage then
 			has_tools = has_tools,
 			token_id = "",                   -- 留空：dsh-mud 用 token 反查（不落 token 本体）
 			session_id = ngx.var.cookie_dshmu_session or "",
-		})
+			key_id = (ngx.ctx.mu_key_id or ""),
+		}
+		usage.begin(usage_ctx)
 		-- token 只用于反查，绝不写进任何记录：dsh-mud 侧按 tokens 表映射成 token_id
 		ngx.ctx.mu_usage.token = token
+	end
+end
+
+-- A plan-level proxy sends the request through the Lua resty-http forwarder
+-- (named location @dshmu_relay_proxy). Plans without a proxy stay on nginx's
+-- native proxy_pass path above. Keep the route/auth/target in ngx.ctx; also
+-- stash a base64 copy in a request header as a defensive fallback for the
+-- internal redirect (it is stripped before reaching the upstream).
+local function no_proxy_matches(hostport, no_proxy)
+	if not no_proxy or no_proxy == "" then return false end
+	local host = tostring(hostport or ""):lower()
+	host = host:gsub("^%[", ""):gsub("%]:%d+$", ""):gsub(":%d+$", "")
+	for item in (tostring(no_proxy) .. ","):gmatch("([^,]+),") do
+		local suffix = item:match("^%s*(.-)%s*$"):lower()
+		suffix = suffix:gsub("^%.", "")
+		if suffix ~= "" then
+			if suffix == "*" then return true end
+			local h = host
+			while h and h ~= "" do
+				if h == suffix then return true end
+				h = h:match("^[^%.]+%.(.+)$")
+			end
+		end
+	end
+	return false
+end
+
+local proxy_cfg = target.proxy
+if type(proxy_cfg) == "table" and type(proxy_cfg.url) == "string"
+	and proxy_cfg.url ~= "" then
+	local no_proxy = proxy_cfg.no_proxy
+	if type(no_proxy) == "table" then no_proxy = table.concat(no_proxy, ",") end
+	if not no_proxy_matches(host, no_proxy) then
+		local pctx = {
+			target = ngx.var.relay_target,
+			host = ngx.var.relay_host,
+			scheme = ngx.var.relay_scheme,
+			auth = ngx.var.relay_auth,
+			xkey = ngx.var.relay_xkey,
+			apikey = ngx.var.relay_apikey,
+			xgoogkey = ngx.var.relay_xgoogkey,
+			plan = ngx.var.relay_plan,
+			instance = ngx.var.relay_instance,
+			proxy_url = proxy_cfg.url,
+			no_proxy = tostring(no_proxy or ""),
+			usage = usage_ctx,
+		}
+		ngx.ctx.relay_proxy = pctx
+		ngx.req.set_header("X-DSHMU-Relay-Proxy-Ctx", ngx.encode_base64(cjson.encode(pctx)))
+		return ngx.exec("@dshmu_relay_proxy")
 	end
 end

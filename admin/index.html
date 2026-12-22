@@ -5053,6 +5053,13 @@ function wireDoctorBadge(summary) {
     } catch (e) { /* 用缓存兜底 */ }
     const extras = (pkg.declared_params || pkg.optional_params || []).slice();
     const missing = (pkg.optional_params || []).slice();
+    const px = row.proxy || {};
+    const pxNoProxy = Array.isArray(px.no_proxy) ? px.no_proxy.join(',') : (px.no_proxy || '');
+    const proxyField = `<label class="field"><span class="label">HTTP 代理 URL（可选）</span>`
+      + `<input class="input mono" id="pkProxy" value="${esc(px.url || '')}" placeholder="http://user:pass@host:8080">`
+      + `<span class="hint">套餐级代理；HTTPS 上游走代理的 CONNECT。不支持 SOCKS。</span></label>`
+      + `<label class="field"><span class="label">no_proxy（可选，逗号分隔）</span>`
+      + `<input class="input mono" id="pkNoProxy" value="${esc(pxNoProxy)}" placeholder="localhost,.internal.example"></label>`;
     const urlField = `<label class="field"><span class="label">base URL（可选，留空用默认）</span>`
       + `<input class="input mono" id="pkBase" placeholder="${esc(pkg.base_url || 'https://…')}">`
       + `<span class="hint">一般不用改；需要自定义端点时才填。</span></label>`;
@@ -5068,13 +5075,13 @@ function wireDoctorBadge(summary) {
           }).join('')
       : '';
     openModal({
-      title: (row.has_key ? '更换 ' : '填写 ') + id + ' 的凭据',
-      sub: 'key 与高级项都可以留空；保存会让网关重载约 1–2 秒，实例不需要重启。',
+      title: '套餐设置 · ' + id,
+      sub: 'key、代理和高级项都可以留空；保存后下一次请求生效，实例不需要重启。',
       size: 'sm',
       body: '<label class="field"><span class="label">API key（可留空）</span>'
         + '<input class="input mono" id="pkKey" placeholder="sk-…（留空则只更新高级项）" autocomplete="off"></label>'
         + `<details style="margin-top:8px"><summary class="faint" style="cursor:pointer;font-size:12px">高级（可选）</summary>`
-        + urlField + extraFields + '</details>',
+        + urlField + extraFields + proxyField + '</details>',
       foot: `<button class="btn ghost" onclick="closeModal()">取消</button>
              <button class="btn primary" onclick="submitPlanKey('${esc(id)}')">保存</button>`,
     });
@@ -5088,18 +5095,25 @@ function wireDoctorBadge(summary) {
       const v = (el.value || '').trim();
       if (v) params[name] = v;
     });
-    if (!key && !baseUrl && Object.keys(params).length === 0) {
-      showModalError('至少填一项（key 或高级项）'); return;
+    const proxyUrl = (($('#pkProxy') || {}).value || '').trim();
+    const noProxy = (($('#pkNoProxy') || {}).value || '').trim();
+    const proxy = { url: proxyUrl, no_proxy: noProxy ? noProxy.split(',').map(s => s.trim()).filter(Boolean) : [] };
+    const row = (window.__planRows || []).find(r => r.id === id) || {};
+    const oldPx = row.proxy || {};
+    const oldNoProxy = (Array.isArray(oldPx.no_proxy) ? oldPx.no_proxy.join(',') : (oldPx.no_proxy || '')).trim();
+    const proxyChanged = proxyUrl !== (oldPx.url || '') || noProxy !== oldNoProxy;
+    if (!key && !baseUrl && Object.keys(params).length === 0 && !proxyChanged) {
+      showModalError('至少填一项（key、代理或高级项）'); return;
     }
     setModalBusy(true); clearModalError();
     act2('plans/' + encodeURIComponent(id) + '/key',
       { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ key, base_url: baseUrl, params }) })
+        body: JSON.stringify({ key, base_url: baseUrl, params, proxy }) })
       .then((r) => {
         setModalBusy(false); closeModal();
-        toast('ok', key ? 'key 已更换' : '高级项已保存', key ? ('末四位 ****' + ((r && r.tail) || key.slice(-4))) : '未改动 key'
+        toast('ok', key ? 'key 已更换' : '套餐设置已保存', key ? ('末四位 ****' + ((r && r.tail) || key.slice(-4))) : '未改动 key'
           + (((r && r.missing) || []).length ? ' · 仍缺：' + r.missing.join(',') : '')
-          + ' · 网关已重启（1–2 秒），立即生效；实例不需要重启');
+          + ' · 下一次请求生效；实例不需要重启');
         refresh();
       })
       .catch(e => { setModalBusy(false); showModalError(e.message); });
@@ -5108,6 +5122,91 @@ function wireDoctorBadge(summary) {
   ;
   ;
 
+  function planKeyRowsHtml(id, keys) {
+    const rows = keys || [];
+    if (!rows.length) return '<div class="muted" style="padding:10px 0">还没有配置 key。</div>';
+    return rows.map(k => `<div style="display:flex;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid var(--line);flex-wrap:wrap">
+      <span class="mono" style="min-width:74px">${esc(k.id)}</span>
+      <span style="min-width:90px">${esc(k.label || '—')}</span>
+      <span class="mono faint">${esc(k.masked || '')}</span>
+      <span class="badge ${k.enabled ? 'ok' : 'warn'} sm">${k.enabled ? '启用' : '停用'}</span>
+      <span class="faint" style="font-size:11.5px">权重 <input class="input mono" style="width:48px;padding:2px 4px" type="number" min="1" max="100" value="${esc(k.weight)}" onchange="updatePlanKeyWeight('${esc(id)}','${esc(k.id)}',this.value)"></span>
+      <span class="faint" style="font-size:11.5px">${k.cooldown_remaining > 0 ? `冷却中 ${k.cooldown_remaining}s` : '正常'}${k.fails ? ` · fails ${k.fails}` : ''}${k.last_status ? ` · HTTP ${k.last_status}` : ''}</span>
+      <span style="flex:1"></span>
+      <button class="btn sm ghost" onclick="testPlanKey('${esc(id)}','${esc(k.id)}')">测活</button>
+      <button class="btn sm ghost" onclick="resetPlanKey('${esc(id)}','${esc(k.id)}')">清冷却</button>
+      <button class="btn sm ghost" onclick="togglePlanKey('${esc(id)}','${esc(k.id)}',${!!k.enabled})">${k.enabled ? '停用' : '启用'}</button>
+      <button class="btn sm danger" onclick="deletePlanKey('${esc(id)}','${esc(k.id)}')">删除</button>
+    </div>`).join('');
+  }
+  function renderPlanKeysModal(id, data) {
+    const keys = data.keys || [];
+    const body = `<div style="max-height:50vh;overflow:auto">${planKeyRowsHtml(id, keys)}</div>
+      <div class="faint" style="margin:14px 0 6px;font-size:12px">添加一把 key（${esc(id)} 的关键文案：同一套餐多把 key 会按会话粘性 + 权重分配；失败自动冷却切换）</div>
+      <div class="row" style="gap:8px;align-items:end;flex-wrap:wrap">
+        <label class="field" style="flex:2;min-width:220px"><span class="label">API key <span class="req">*</span></span><input class="input mono" id="npkKey" autocomplete="off" placeholder="sk-…"></label>
+        <label class="field" style="flex:1;min-width:120px"><span class="label">标签</span><input class="input" id="npkLabel" placeholder="套餐 1 / 备用"></label>
+        <label class="field" style="width:84px"><span class="label">权重</span><input class="input mono" id="npkWeight" type="number" min="1" max="100" value="1"></label>
+        <button class="btn primary" onclick="addPlanKey('${esc(id)}')">添加</button>
+      </div>`;
+    openModal({
+      title: '管理 key · ' + id,
+      sub: '每把 key 独立冷却；有冷却时其它 key 继续服务。测活只请求模型列表（不产生对话费用）。',
+      size: 'lg', body,
+      foot: `<button class="btn ghost" onclick="closeModal();openPlanKey('${esc(id)}')">代理 / 高级设置</button>`
+        + '<button class="btn ghost" onclick="closeModal()">关闭</button>',
+    });
+  }
+  window.openPlanKeys = async function (id) {
+    try { renderPlanKeysModal(id, await api('plans/' + encodeURIComponent(id) + '/keys')); }
+    catch (e) { toast('err', '读取 key 失败', e.message); }
+  };
+  window.addPlanKey = function (id) {
+    const key = ((document.getElementById('npkKey') || {}).value || '').trim();
+    if (!key) { toast('err', '缺少 key', '请填写 API key'); return; }
+    const body = { key, label: ((document.getElementById('npkLabel') || {}).value || '').trim(),
+                   weight: parseInt((document.getElementById('npkWeight') || {}).value || '1', 10) || 1 };
+    act2('plans/' + encodeURIComponent(id) + '/keys', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      .then((r) => { toast('ok', '已添加 key', (r.key || {}).id || ''); refresh(); renderPlanKeysModal(id, r); })
+      .catch(e => toast('err', '添加失败', e.message));
+  };
+  window.updatePlanKeyWeight = function (id, kid, value) {
+    const weight = parseInt(value || '1', 10) || 1;
+    act2('plans/' + encodeURIComponent(id) + '/keys/' + encodeURIComponent(kid), { method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ weight }) })
+      .then(() => { refresh(); openPlanKeys(id); })
+      .catch(e => toast('err', '改权重失败', e.message));
+  };
+  window.togglePlanKey = function (id, kid, enabledNow) {
+    act2('plans/' + encodeURIComponent(id) + '/keys/' + encodeURIComponent(kid), { method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: !enabledNow }) })
+      .then(() => { refresh(); openPlanKeys(id); })
+      .catch(e => toast('err', '切换失败', e.message));
+  };
+  window.deletePlanKey = function (id, kid) {
+    confirmModal({
+      title: '删除 key ' + kid + '？', sub: '只会删除这一把 key，不影响套餐其它 key 和模型清单',
+      okText: '删除', okClass: 'danger-solid',
+      onOk: () => act2('plans/' + encodeURIComponent(id) + '/keys/' + encodeURIComponent(kid), { method: 'DELETE' })
+        .then((r) => { toast('ok', '已删除 key', kid); refresh(); renderPlanKeysModal(id, r); })
+        .catch(e => toast('err', '删除失败', e.message)),
+    });
+  };
+  window.testPlanKey = function (id, kid) {
+    act2('plans/' + encodeURIComponent(id) + '/keys/' + encodeURIComponent(kid) + '/test', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' }, body: '{}' })
+      .then((r) => toast(r.ok ? 'ok' : 'err', r.ok ? '测活成功' : '测活失败',
+        r.ok ? `${r.models || 0} 个模型可见` : (r.error || ('HTTP ' + (r.status || 0)))))
+      .then(() => { refresh(); openPlanKeys(id); })
+      .catch(e => toast('err', '测活失败', e.message));
+  };
+  window.resetPlanKey = function (id, kid) {
+    act2('plans/' + encodeURIComponent(id) + '/keys/' + encodeURIComponent(kid) + '/reset', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' }, body: '{}' })
+      .then(() => { toast('ok', '已清除冷却', kid); refresh(); openPlanKeys(id); })
+      .catch(e => toast('err', '重置失败', e.message));
+  };
   window.wireModels = async function () {
     const [pk, pl, ch] = await Promise.all([api('packages'), api('plans'), api('default-chain')]);
 
@@ -5154,7 +5253,7 @@ function wireDoctorBadge(summary) {
           <td><span class="faint" style="font-size:11.5px">${(r.owner && r.owner !== '*') ? '用户自建' : '管理员'}</span></td>
           <td>${r.key_required === false
             ? '<span class="badge outline sm" title="该 provider 本来就不需要 key（如免费额度）">无需</span>'
-            : (r.has_key ? '<span class="badge ok sm">有</span>'
+            : (r.has_key ? `<span class="badge ok sm" title="套餐已配置 ${r.key_count || 1} 把 key">有${r.key_count > 1 ? ' (' + r.key_count + ')' : ''}</span>`
                          : '<span class="badge warn sm" title="还没填 key，这个套餐目前不可用">未设置</span>')}</td>
           <td>${(r.models || []).length
             ? `<span class="strong">${(r.models || []).length} 个</span>`
@@ -5168,7 +5267,8 @@ function wireDoctorBadge(summary) {
             ${r.discover
               ? `<button class="btn icon ghost" title="检测可用模型（8–40s）" onclick="probePlan('${esc(r.id)}')"><svg class="i i-sm"><use href="#i-pulse"/></svg></button>`
               : `<button class="btn icon ghost" disabled title="该 provider 不支持自动检测（包声明没有 discover），请手动勾选模型子集"><svg class="i i-sm"><use href="#i-pulse"/></svg></button>`}
-            <button class="btn icon ghost" title="改 key" onclick="openPlanKey('${esc(r.id)}')"><svg class="i i-sm"><use href="#i-key"/></svg></button>
+            <button class="btn sm ghost" title="管理这个套餐的多把 key（轮转/冷却/测活）" onclick="openPlanKeys('${esc(r.id)}')">多 key</button>
+            <button class="btn icon ghost" title="改单把 key / 代理 / 高级项" onclick="openPlanKey('${esc(r.id)}')"><svg class="i i-sm"><use href="#i-key"/></svg></button>
             <button class="btn icon danger" title="删除" onclick="confirmDeletePlan('${esc(r.id)}')"><svg class="i i-sm"><use href="#i-trash"/></svg></button>
           </div></td></tr>`;
       }).join('') : '<tr><td colspan="10" class="muted">还没有套餐。</td></tr>';
