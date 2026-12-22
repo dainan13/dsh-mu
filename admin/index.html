@@ -1130,42 +1130,96 @@ html.wiring .side-stack .flags { visibility: hidden; }
         <div class="page-head">
           <div class="titles">
             <h1 class="page-title" id="t-usage">用量</h1>
-            <p class="page-sub" id="usageSub">最近 7 天的平台调用记录：谁在用、用哪个模型、多快、多大。token 数只在请求能读到 usage 时才有。</p>
+            <p class="page-sub" id="usageSub">按时间、实例、模型自由查看用量；长期数据按小时保存。</p>
           </div>
           <div class="page-tools">
+            <a class="btn ghost" id="usageCsv" href="#" title="导出当前筛选和明细分组">导出 CSV</a>
             <button class="btn ghost" onclick="wireUsage()"><svg class="i i-sm"><use href="#i-refresh"/></svg>刷新</button>
           </div>
         </div>
 
         <div class="chips" id="usageKpi" style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:16px"></div>
 
+        <div class="panel" style="margin-bottom:16px">
+          <div class="panel-head"><h2>筛选与分组</h2><span class="sub" id="usageHint">趋势、占比、明细可以分别选择维度。</span></div>
+          <div class="panel-body usage-filter-body">
+          <div class="usage-filter-grid">
+            <label class="field"><span class="label">时间范围</span>
+              <select class="input" id="usageRange">
+                <option value="today">今日</option><option value="yesterday">昨日</option>
+                <option value="7d">近 7 天</option><option value="30d">近 30 天</option>
+                <option value="custom">自定义</option>
+              </select></label>
+            <label class="field"><span class="label">从</span>
+              <input class="input" type="date" id="usageFrom"></label>
+            <label class="field"><span class="label">到（含当天）</span>
+              <input class="input" type="date" id="usageTo"></label>
+            <label class="field"><span class="label">粒度</span>
+              <select class="input" id="usageGranularity">
+                <option value="auto">自动</option><option value="hour">小时</option><option value="day">天</option>
+              </select></label>
+            <label class="field"><span class="label">实例</span>
+              <select class="input" id="usageInstance"><option value="">全部</option></select></label>
+            <label class="field"><span class="label">用户</span>
+              <select class="input" id="usageUser"><option value="">全部</option></select></label>
+            <label class="field"><span class="label">服务商</span>
+              <select class="input" id="usageProvider"><option value="">全部</option></select></label>
+            <label class="field"><span class="label">套餐</span>
+              <select class="input" id="usagePlan"><option value="">全部</option></select></label>
+            <label class="field"><span class="label">模型</span>
+              <select class="input" id="usageModel"><option value="">全部</option></select></label>
+            <label class="field"><span class="label">密钥</span>
+              <select class="input" id="usageKey"><option value="">全部</option></select></label>
+            <label class="field"><span class="label">图表指标</span>
+              <select class="input" id="usageMetric">
+                <option value="requests">请求数</option><option value="total_tokens">总 tokens</option>
+                <option value="errors">失败数</option><option value="bytes_out">出流量</option>
+              </select></label>
+            <button class="btn primary" onclick="wireUsage()">查询</button>
+            <button class="btn ghost" onclick="resetUsageFilters()">重置</button>
+          </div>
+          <div class="usage-filter-grid usage-filter-grid-tight">
+            <label class="field"><span class="label">趋势拆分</span>
+              <select class="input" id="usageSeriesGroup">
+                <option value="">不拆分（总量）</option>
+                <option value="model">模型</option><option value="instance">实例</option>
+                <option value="provider">服务商</option><option value="plan">套餐</option>
+                <option value="user">用户</option><option value="key_id">密钥</option>
+              </select></label>
+            <label class="field"><span class="label">占比维度</span>
+              <select class="input" id="usageShareGroup">
+                <option value="model">模型</option><option value="instance">实例</option>
+                <option value="provider">服务商</option><option value="plan">套餐</option>
+                <option value="user">用户</option><option value="key_id">密钥</option>
+              </select></label>
+            <label class="field"><span class="label">明细分组</span>
+              <select class="input" id="usageTableGroup">
+                <option value="model">模型</option><option value="instance">实例</option>
+                <option value="provider">服务商</option><option value="plan">套餐</option>
+                <option value="user">用户</option><option value="key_id">密钥</option>
+              </select></label>
+          </div>
+          </div>
+        </div>
+
         <div class="panel">
-          <div class="panel-head"><h2>按用户</h2><span class="sub" id="usageUsersSub">·</span></div>
-          <div class="panel-scroll" style="max-height:320px">
-            <table class="data compact">
-              <thead><tr><th>用户</th><th>实例</th><th class="num">请求</th><th class="num">平均耗时</th><th class="num">出流量</th><th class="num">失败</th><th>最近活跃</th></tr></thead>
-              <tbody id="usageUsersBody"></tbody>
-            </table>
-          </div>
+          <div class="panel-head"><h2>时间趋势</h2><span class="sub" id="usageTrendSub">·</span></div>
+          <div class="usage-chart-box"><canvas id="usageTrendChart"></canvas></div>
         </div>
 
-        <div class="panel" style="margin-top:16px">
-          <div class="panel-head"><h2>按模型</h2><span class="sub" id="usageModelsSub">·</span></div>
-          <div class="panel-scroll" style="max-height:320px">
-            <table class="data compact">
-              <thead><tr><th>服务商</th><th>模型</th><th class="num">请求</th><th class="num">平均耗时</th><th class="num">出流量</th><th class="num">失败</th></tr></thead>
-              <tbody id="usageModelsBody"></tbody>
-            </table>
+        <div class="usage-bottom-grid">
+          <div class="panel">
+            <div class="panel-head"><h2>占比</h2><span class="sub" id="usageShareSub">·</span></div>
+            <div class="usage-chart-box"><canvas id="usageShareChart"></canvas></div>
           </div>
-        </div>
-
-        <div class="panel" style="margin-top:16px">
-          <div class="panel-head"><h2>按日</h2><span class="sub" id="usageSeriesSub">·</span></div>
-          <div class="panel-scroll" style="max-height:280px">
-            <table class="data compact">
-              <thead><tr><th>日期</th><th class="num">请求</th><th class="num">活跃用户</th><th class="num">出流量</th></tr></thead>
-              <tbody id="usageSeriesBody"></tbody>
-            </table>
+          <div class="panel">
+            <div class="panel-head"><h2>明细</h2><span class="sub" id="usageDetailSub">·</span></div>
+            <div class="panel-scroll" style="max-height:360px">
+              <table class="data compact">
+                <thead><tr id="usageDetailHead"></tr></thead>
+                <tbody id="usageDetailBody"></tbody>
+              </table>
+            </div>
           </div>
         </div>
       </section>
@@ -6993,79 +7047,422 @@ html.wiring .side-stack .flags { visibility: hidden; }
 })();
 </script>
 
+<script src="chart.umd.min.js"></script>
 <script>
 /* ==========================================================================
-   用量页（只读）：/api/usage?view=today|users|models|series&days=N
+   用量页（BI 式查询）：/api/usage/query + 本地 Chart.js
    ========================================================================== */
 (function () {
   const esc = (v) => String(v == null ? '' : v)
     .replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const mb = (n) => ((Number(n) || 0) / 1024 / 1024).toFixed(1) + ' MB';
-  const when = (ts) => (ts ? new Date(ts * 1000).toLocaleString() : '—');
+  const num = (n) => new Intl.NumberFormat('zh-CN').format(Number(n) || 0);
+  const compact = (n) => {
+    n = Number(n) || 0;
+    if (Math.abs(n) >= 1e6) return (n / 1e6).toFixed(1) + 'M';
+    if (Math.abs(n) >= 1e3) return (n / 1e3).toFixed(1) + 'K';
+    return num(n);
+  };
+  const tz = -new Date().getTimezoneOffset();
+  const GROUP_LABEL = { model: '模型', instance: '实例', provider: '服务商',
+    plan: '套餐', user: '用户', key_id: '密钥' };
+  const METRIC_LABEL = { requests: '请求数', total_tokens: '总 tokens',
+    errors: '失败数', bytes_out: '出流量' };
+  const PALETTE = ['#2563eb', '#16a34a', '#f59e0b', '#dc2626', '#7c3aed',
+    '#0891b2', '#db2777', '#65a30d', '#ea580c', '#4f46e5', '#0d9488', '#be123c'];
+  let metricValue = (v) => Number(v) || 0;
+  let metricText = (v) => num(v);
+  let metricAxis = (v) => compact(v);
+  let trendChart = null;
+  let shareChart = null;
+  let wired = false;
+  let querySeq = 0;
+
+  const el = (id) => document.getElementById(id);
+  const qs = (id) => (el(id) || {}).value || '';
+
+  function localDate(ts) {
+    const d = new Date((Number(ts) || 0) * 1000);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  }
+  function localNow() { return Date.now() / 1000; }
+  function startOfLocalDay(ts) {
+    const d = new Date((Number(ts) || 0) * 1000);
+    d.setHours(0, 0, 0, 0);
+    return d.getTime() / 1000;
+  }
+  function parseLocalDate(value) {
+    const m = String(value || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) return 0;
+    return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0).getTime() / 1000;
+  }
+
+  function rangeFor() {
+    const mode = qs('usageRange');
+    const now = localNow();
+    const today0 = startOfLocalDay(now);
+    if (mode === 'custom') {
+      let from = parseLocalDate(qs('usageFrom'));
+      let toDay = parseLocalDate(qs('usageTo'));
+      if (!from) from = today0;
+      if (!toDay) toDay = from;
+      return { from, to: toDay + 86400 };
+    }
+    if (mode === 'yesterday') return { from: today0 - 86400, to: today0 };
+    if (mode === '30d') return { from: today0 - 29 * 86400, to: now };
+    if (mode === '7d') return { from: today0 - 6 * 86400, to: now };
+    return { from: today0, to: now };
+  }
+
+  function setDateInputs() {
+    const mode = qs('usageRange');
+    const custom = mode === 'custom';
+    const fromEl = el('usageFrom');
+    const toEl = el('usageTo');
+    if (fromEl) fromEl.disabled = !custom;
+    if (toEl) toEl.disabled = !custom;
+    if (custom) {
+      if (!qs('usageFrom')) {
+        const d = new Date(); d.setDate(d.getDate() - 6);
+        if (fromEl) fromEl.value = localDate(d.getTime() / 1000);
+      }
+      if (!qs('usageTo')) {
+        if (toEl) toEl.value = localDate(Date.now() / 1000);
+      }
+      return;
+    }
+    const r = rangeFor();
+    if (fromEl) fromEl.value = localDate(r.from);
+    if (toEl) toEl.value = localDate(r.to - 1);
+  }
+
+  function resolveGranularity(from, to) {
+    const g = qs('usageGranularity');
+    if (g === 'hour' || g === 'day') return g;
+    return (to - from) <= 7 * 86400 ? 'hour' : 'day';
+  }
+
+  function filters() {
+    const out = {};
+    for (const dim of ['instance', 'user', 'provider', 'plan', 'model', 'key_id']) {
+      const v = qs(dim === 'key_id' ? 'usageKey' : 'usage' + dim.charAt(0).toUpperCase() + dim.slice(1));
+      if (v) out[dim] = [v];
+    }
+    return out;
+  }
+
+  function makeParams(range, timeGroup, groupBy, limit) {
+    const p = new URLSearchParams();
+    p.set('from', String(Math.floor(range.from)));
+    p.set('to', String(Math.floor(range.to)));
+    p.set('tz', String(tz));
+    p.set('time_group', timeGroup || 'none');
+    if (groupBy) p.set('group_by', Array.isArray(groupBy) ? groupBy.join(',') : groupBy);
+    p.set('limit', String(limit || 500));
+    const fs = filters();
+    for (const [k, vals] of Object.entries(fs)) {
+      if (vals && vals.length) p.set(k, vals.join(','));
+    }
+    return p;
+  }
+
+  async function getQuery(params) {
+    const r = await fetch('api/usage/query?' + params.toString(), { credentials: 'same-origin' });
+    const txt = await r.text();
+    let b = {};
+    try { b = txt ? JSON.parse(txt) : {}; } catch (e) {}
+    if (!r.ok) throw new Error(b.error || b.detail || r.statusText);
+    return b;
+  }
+
+  function facetLabel(dim, value) {
+    if (value === '') return dim === 'key_id' ? '（默认/单 key）' : '（空）';
+    return value;
+  }
+
+  function fillFacets(facets) {
+    const dims = [['instance', 'usageInstance'], ['user', 'usageUser'],
+      ['provider', 'usageProvider'], ['plan', 'usagePlan'], ['model', 'usageModel'],
+      ['key_id', 'usageKey']];
+    for (const [dim, id] of dims) {
+      const select = el(id);
+      if (!select) continue;
+      const current = select.value;
+      const values = (facets && facets[dim]) || [];
+      const seen = new Set();
+      let html = '<option value="">全部</option>';
+      for (const v of values) {
+        if (seen.has(v)) continue;
+        seen.add(v);
+        html += `<option value="${esc(v)}">${esc(facetLabel(dim, v))}</option>`;
+      }
+      if (current && !seen.has(current)) html += `<option value="${esc(current)}">${esc(facetLabel(dim, current))}</option>`;
+      select.innerHTML = html;
+      select.value = current || '';
+    }
+  }
 
   function kpi(label, value, hint) {
-    return `<div class="card" style="min-width:170px;padding:12px 14px">
+    return `<div class="card" style="min-width:160px;padding:12px 14px">
       <div style="font-size:11px;color:var(--ink-3)">${esc(label)}</div>
-      <div style="font-size:22px;font-weight:600;margin-top:2px">${esc(value)}</div>
+      <div style="font-size:21px;font-weight:600;margin-top:2px">${esc(value)}</div>
       ${hint ? `<div style="font-size:11px;color:var(--ink-3);margin-top:2px">${esc(hint)}</div>` : ''}
     </div>`;
   }
 
-  async function api(path) {
-    const r = await fetch(path, { credentials: 'same-origin' });
-    if (!r.ok) throw new Error(r.statusText);
-    return r.json();
+  function bucketLabel(bucket, timeGroup) {
+    if (timeGroup === 'day') return String(bucket || '').slice(5);
+    const d = new Date((Number(bucket) || 0) * 1000);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:00`;
+  }
+
+  function buildBuckets(range, timeGroup) {
+    const out = [];
+    if (timeGroup === 'hour') {
+      const start = Math.floor(range.from / 3600) * 3600;
+      for (let t = start; t < range.to && out.length < 5000; t += 3600) out.push(t);
+    } else {
+      const d = new Date(range.from * 1000);
+      d.setHours(0, 0, 0, 0);
+      while (d.getTime() / 1000 < range.to && out.length < 4000) {
+        out.push(localDate(d.getTime() / 1000));
+        d.setDate(d.getDate() + 1);
+      }
+    }
+    return out;
+  }
+
+  function formatMetric(v) { return metricText(v); }
+  function formatAxis(v) { return metricAxis(v); }
+
+  function groupLabel(dim, v) {
+    if (v === '' || v == null) return dim === 'key_id' ? '（默认/单 key）' : '（空）';
+    return String(v);
+  }
+
+  function renderTrend(data, timeGroup, splitDim, metric, range) {
+    const rows = data.rows || [];
+    const buckets = buildBuckets(range, timeGroup);
+    const bucketSeen = new Set(buckets.map((b) => String(b)));
+    for (const row of rows) {
+      const b = row.bucket;
+      const k = String(b);
+      if (!bucketSeen.has(k)) { bucketSeen.add(k); buckets.push(b); }
+    }
+    const isHour = timeGroup === 'hour';
+    buckets.sort((a, b) => isHour ? Number(a) - Number(b) : String(a).localeCompare(String(b)));
+    const labels = buckets.map(b => bucketLabel(b, timeGroup));
+    let datasets = [];
+    if (splitDim) {
+      const totals = {};
+      for (const row of rows) {
+        const g = groupLabel(splitDim, row[splitDim]);
+        totals[g] = (totals[g] || 0) + metricValue(row[metric]);
+      }
+      const groups = Object.keys(totals).sort((a, b) => totals[b] - totals[a]);
+      const top = groups.slice(0, 12);
+      const other = groups.slice(12);
+      const useGroups = top.slice();
+      if (other.length) useGroups.push('其他');
+      const index = new Map(useGroups.map((g, i) => [g, i]));
+      const dataMap = {};
+      for (const row of rows) {
+        let g = groupLabel(splitDim, row[splitDim]);
+        if (!index.has(g)) g = '其他';
+        if (!dataMap[g]) dataMap[g] = {};
+        dataMap[g][String(row.bucket)] = (dataMap[g][String(row.bucket)] || 0) + metricValue(row[metric]);
+      }
+      datasets = useGroups.map((g, i) => ({
+        label: g,
+        data: buckets.map(b => dataMap[g] ? (dataMap[g][String(b)] || 0) : 0),
+        backgroundColor: PALETTE[i % PALETTE.length],
+        borderColor: PALETTE[i % PALETTE.length],
+        borderWidth: 1,
+        stack: 'usage',
+      }));
+    } else {
+      const map = {};
+      for (const row of rows) map[String(row.bucket)] = (map[String(row.bucket)] || 0) + metricValue(row[metric]);
+      datasets = [{ label: METRIC_LABEL[metric] || metric,
+        data: buckets.map(b => map[String(b)] || 0),
+        backgroundColor: '#2563eb', borderColor: '#2563eb', borderWidth: 1, stack: 'usage' }];
+    }
+    if (trendChart) trendChart.destroy();
+    const canvas = el('usageTrendChart');
+    if (!canvas || !window.Chart) return;
+    trendChart = new Chart(canvas, {
+      type: 'bar',
+      data: { labels, datasets },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        plugins: {
+          legend: { display: !!splitDim, position: 'bottom', labels: { boxWidth: 10, font: { size: 11 } } },
+          tooltip: { callbacks: { label: (ctx) => `${ctx.dataset.label || ''}: ${formatMetric(ctx.parsed.y)}` } },
+        },
+        scales: {
+          x: { stacked: true, ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 16, font: { size: 10 } }, grid: { display: false } },
+          y: { stacked: true, beginAtZero: true, ticks: { font: { size: 10 }, callback: (v) => formatAxis(v) } },
+        },
+      },
+    });
+  }
+
+  function renderShare(data, dim, metric) {
+    let rows = (data.rows || []).filter(r => metricValue(r[metric]) > 0);
+    rows.sort((a, b) => metricValue(b[metric]) - metricValue(a[metric]));
+    const top = rows.slice(0, 12);
+    const rest = rows.slice(12);
+    if (rest.length) {
+      const other = Object.assign({}, rest[0]);
+      for (const r of rest) {
+        other[metric] = metricValue(other[metric]) + metricValue(r[metric]);
+        other[dim] = '其他';
+      }
+      other[dim] = '其他';
+      top.push(other);
+    }
+    const labels = top.map(r => groupLabel(dim, r[dim]));
+    const values = top.map(r => metricValue(r[metric]));
+    if (shareChart) shareChart.destroy();
+    const canvas = el('usageShareChart');
+    if (!canvas || !window.Chart) return;
+    shareChart = new Chart(canvas, {
+      type: 'doughnut',
+      data: { labels, datasets: [{ data: values, backgroundColor: PALETTE, borderWidth: 1, borderColor: '#ffffff' }] },
+      options: {
+        responsive: true, maintainAspectRatio: false, cutout: '56%',
+        plugins: {
+          legend: { position: 'bottom', labels: { boxWidth: 10, font: { size: 11 } } },
+          tooltip: { callbacks: { label: (ctx) => `${ctx.label}: ${formatMetric(ctx.parsed)}` } },
+        },
+      },
+    });
+  }
+
+  function renderDetail(data, dim) {
+    const rows = data.rows || [];
+    const head = el('usageDetailHead');
+    const body = el('usageDetailBody');
+    if (!head || !body) return;
+    head.innerHTML = `<th>${esc(GROUP_LABEL[dim] || dim)}</th><th class="num">请求</th>
+      <th class="num">失败</th><th class="num">总 tokens</th><th class="num">输入 / 输出</th>
+      <th class="num">平均延迟</th><th class="num">出流量</th><th class="num">工具 / 图</th>`;
+    if (!rows.length) {
+      body.innerHTML = '<tr><td colspan="8" class="faint" style="padding:14px">当前条件下没有用量记录。</td></tr>';
+      return;
+    }
+    body.innerHTML = rows.map(r => `<tr>
+      <td class="mono">${esc(groupLabel(dim, r[dim]))}</td>
+      <td class="num">${num(r.requests)}</td>
+      <td class="num">${num(r.errors)}${r.requests ? ` <span class="faint">(${Math.round((r.error_rate || 0) * 1000) / 10}%)</span>` : ''}</td>
+      <td class="num">${num(r.total_tokens)}</td>
+      <td class="num faint">${num(r.prompt_tokens)} / ${num(r.completion_tokens)}</td>
+      <td class="num">${r.avg_latency_ms ? Math.round(r.avg_latency_ms) + ' ms' : '—'}</td>
+      <td class="num">${mb(r.bytes_out)}</td>
+      <td class="num faint">${num(r.tool_calls)} / ${num(r.images)}</td>
+    </tr>`).join('');
+  }
+
+  function setCsvLink(range, tableGroup) {
+    const a = el('usageCsv');
+    if (!a) return;
+    const p = makeParams(range, 'none', tableGroup, 5000);
+    a.href = 'api/usage/export?' + p.toString();
+  }
+
+  function initUsage() {
+    if (wired) return;
+    wired = true;
+    const range = el('usageRange');
+    if (range && range.value === 'today') range.value = '7d';
+    setDateInputs();
+    const trigger = () => { window.wireUsage(); };
+    ['usageRange', 'usageGranularity', 'usageMetric', 'usageSeriesGroup',
+     'usageShareGroup', 'usageTableGroup', 'usageInstance', 'usageUser',
+     'usageProvider', 'usagePlan', 'usageModel', 'usageKey', 'usageFrom', 'usageTo']
+      .forEach((id) => {
+        const node = el(id);
+        if (!node) return;
+        node.addEventListener('change', () => {
+          if (id === 'usageRange') setDateInputs();
+          trigger();
+        });
+      });
+    setDateInputs();
   }
 
   window.wireUsage = async function () {
-    const kpiBox = document.getElementById('usageKpi');
+    const kpiBox = el('usageKpi');
     if (!kpiBox) return;
+    initUsage();
+    const seq = ++querySeq;
+    const range = rangeFor();
+    const granularity = resolveGranularity(range.from, range.to);
+    const metric = qs('usageMetric') || 'requests';
+    const seriesGroup = qs('usageSeriesGroup');
+    const shareGroup = qs('usageShareGroup') || 'model';
+    const tableGroup = qs('usageTableGroup') || 'model';
+    metricValue = (v) => Number(v) || 0;
+    metricText = (v) => metric === 'bytes_out' ? mb(v) : num(v);
+    metricAxis = (v) => metric === 'bytes_out' ? mb(v) : compact(v);
     try {
-      const [today, users, models, series] = await Promise.all([
-        api('api/usage?view=today'), api('api/usage?view=users&days=7'),
-        api('api/usage?view=models&days=7'), api('api/usage?view=series&days=14'),
+      const trendParams = makeParams(range, granularity, seriesGroup, 5000);
+      const shareParams = makeParams(range, 'none', shareGroup, 100);
+      const tableParams = makeParams(range, 'none', tableGroup, 500);
+      const [trendData, shareData, tableData] = await Promise.all([
+        getQuery(trendParams), getQuery(shareParams), getQuery(tableParams),
       ]);
-      const all = today.all || {};
+      if (seq !== querySeq) return;
+      fillFacets(shareData.facets || {});
+      const summary = shareData.summary || {};
+      const totalTokens = Number(summary.total_tokens) || 0;
       kpiBox.innerHTML = [
-        kpi('今日请求', today.today ? today.today.req : 0),
-        kpi('累计请求', all.req || 0),
-        kpi('活跃用户', all.users || 0, '有请求的账号数'),
-        kpi('平均耗时', (all.lat ? Math.round(all.lat) : 0) + ' ms'),
-        kpi('累计流量', mb((all.bin || 0) + (all.bout || 0))),
-        kpi('失败', all.errs || 0, '状态非 ok 的请求'),
+        kpi('请求数', num(summary.requests || 0), '当前筛选范围'),
+        kpi('总 tokens', num(totalTokens), `输入 ${num(summary.prompt_tokens || 0)} · 输出 ${num(summary.completion_tokens || 0)}`),
+        kpi('失败率', summary.requests ? `${(Number(summary.error_rate || 0) * 100).toFixed(1)}%` : '—', `失败 ${num(summary.errors || 0)}`),
+        kpi('平均延迟', summary.avg_latency_ms ? num(Math.round(summary.avg_latency_ms)) + ' ms' : '—', '按请求平均'),
+        kpi('出流量', mb(summary.bytes_out || 0), `输入 ${mb(summary.bytes_in || 0)}`),
       ].join('');
-
-      document.getElementById('usageUsersBody').innerHTML = (users.rows || []).length
-        ? users.rows.map((r) => `<tr>
-            <td>${esc(r.user || '—')}</td><td class="mono">${esc(r.instance || '—')}</td>
-            <td class="num">${r.req}</td><td class="num">${Math.round(r.lat || 0)} ms</td>
-            <td class="num">${mb(r.bout)}</td><td class="num">${r.errs || 0}</td>
-            <td class="mono faint">${esc(when(r.last))}</td></tr>`).join('')
-        : '<tr><td colspan="7" class="faint" style="padding:14px">最近 7 天没有用量记录。</td></tr>';
-
-      document.getElementById('usageModelsBody').innerHTML = (models.rows || []).length
-        ? models.rows.map((r) => `<tr>
-            <td class="mono">${esc(r.provider || '—')}</td><td class="mono">${esc(r.model || '—')}</td>
-            <td class="num">${r.req}</td><td class="num">${Math.round(r.lat || 0)} ms</td>
-            <td class="num">${mb(r.bout)}</td><td class="num">${r.errs || 0}</td></tr>`).join('')
-        : '<tr><td colspan="6" class="faint" style="padding:14px">最近 7 天没有用量记录。</td></tr>';
-
-      document.getElementById('usageSeriesBody').innerHTML = (series.rows || []).length
-        ? series.rows.map((r) => `<tr><td class="mono">${esc(r.day)}</td>
-            <td class="num">${r.req}</td><td class="num">${r.users}</td>
-            <td class="num">${mb(r.bout)}</td></tr>`).join('')
-        : '<tr><td colspan="4" class="faint" style="padding:14px">最近 14 天没有用量记录。</td></tr>';
-
-      const sub = document.getElementById('usageSub');
-      if (sub) sub.textContent = `最近 7 天的平台调用记录。累计 ${all.req || 0} 次请求 · ${all.users || 0} 个账号有请求 · 平均 ${Math.round(all.lat || 0)} ms。`;
+      renderTrend(trendData, granularity, seriesGroup, metric, range);
+      renderShare(shareData, shareGroup, metric);
+      renderDetail(tableData, tableGroup);
+      setCsvLink(range, tableGroup);
+      const sub = el('usageSub');
+      if (sub) sub.textContent = `${localDate(range.from)} 至 ${localDate(range.to - 1)} · 已按 ${granularity === 'hour' ? '小时' : '天'}查询；长期数据来自小时汇总。`;
+      const trendSub = el('usageTrendSub');
+      if (trendSub) trendSub.textContent = `${METRIC_LABEL[metric] || metric} · ${granularity === 'hour' ? '按小时' : '按天'}${seriesGroup ? ' · 按' + (GROUP_LABEL[seriesGroup] || seriesGroup) + '拆分' : ''}`;
+      const shareSub = el('usageShareSub');
+      if (shareSub) shareSub.textContent = `按${GROUP_LABEL[shareGroup] || shareGroup} · ${METRIC_LABEL[metric] || metric}`;
+      const detailSub = el('usageDetailSub');
+      if (detailSub) detailSub.textContent = `按${GROUP_LABEL[tableGroup] || tableGroup} · 当前筛选`;
+      const err = el('usageHint');
+      if (err) err.textContent = '趋势、占比、明细可以分别选择维度；导出 CSV 对应明细分组。';
     } catch (e) {
       kpiBox.innerHTML = `<div class="notice warn"><div class="body">读取用量失败：${esc(e.message)}</div></div>`;
     }
   };
 
-  function loadIfVisible() {
+  window.resetUsageFilters = function () {
+    const set = (id, value) => { const n = el(id); if (n) n.value = value; };
+    set('usageRange', '7d');
+    set('usageGranularity', 'auto');
+    set('usageMetric', 'requests');
+    set('usageSeriesGroup', '');
+    set('usageShareGroup', 'model');
+    set('usageTableGroup', 'model');
+    for (const id of ['usageInstance', 'usageUser', 'usageProvider', 'usagePlan', 'usageModel', 'usageKey']) set(id, '');
+    setDateInputs();
+    window.wireUsage();
+  };
+
+  function observeView() {
     const v = document.getElementById('v-usage');
-    if (v && !v.hidden) window.wireUsage();
+    if (!v) return;
+    new MutationObserver(() => {
+      if (!v.hidden) window.wireUsage();
+    }).observe(v, { attributes: true, attributeFilter: ['hidden', 'class'] });
   }
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {
@@ -7076,20 +7473,12 @@ html.wiring .side-stack .flags { visibility: hidden; }
     if (location.hash.indexOf('usage') >= 0) window.wireUsage();
     observeView();
   }
-  // 页面是用 `go()` 切的（history/pushState 不一定触发 hashchange ✗），
-  // 所以直接盯「视图从 hidden 变成可见」这一个事实 ✓ 最可靠 ✓
-  function observeView() {
-    const v = document.getElementById('v-usage');
-    if (!v) return;
-    new MutationObserver(() => {
-      if (!v.hidden) window.wireUsage();
-    }).observe(v, { attributes: true, attributeFilter: ['hidden', 'class'] });
-  }
   window.addEventListener('hashchange', () => {
     if (location.hash.indexOf('usage') >= 0) window.wireUsage();
   });
 })();
 </script>
+
 
 <script>
 /* ==========================================================================

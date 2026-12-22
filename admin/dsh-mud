@@ -228,6 +228,16 @@ def _warm_channels_cache(interval: float = 300.0) -> None:
         time.sleep(interval)
 
 
+def _warm_usage_rollup(interval: float = 300.0) -> None:
+    """Keep usage_hourly current and enforce the raw-detail retention window."""
+    while True:
+        try:
+            mu.usage_hourly_rollup(recent_hours=2)
+        except Exception:  # noqa: BLE001 - a rollup hiccup must not kill the admin
+            pass
+        time.sleep(interval)
+
+
 def _warm_doctor_cache(interval: float = 60.0) -> None:
     """后台定时跑一次体检，让 /api/doctor-summary 和首页那条缓存常年是热的 ✓（失败忽略 ✓）"""
     while True:
@@ -823,6 +833,8 @@ ROUTES: list[tuple[str, re.Pattern, str]] = [
     ("POST", re.compile(r"^/api/runtimes/verify$"), "runtime_verify"),
     ("DELETE", re.compile(r"^/api/runtimes/([\w.-]+)$"), "runtime_delete"),
     ("GET", re.compile(r"^/api/usage$"), "usage_view"),
+    ("GET", re.compile(r"^/api/usage/query$"), "usage_query"),
+    ("GET", re.compile(r"^/api/usage/export$"), "usage_export"),
     ("GET", re.compile(r"^/api/plans$"), "plan_list"),
     ("GET", re.compile(r"^/api/plans/([\w.-]+)/keys$"), "plan_keys_list"),
     ("POST", re.compile(r"^/api/plans/([\w.-]+)/keys$"), "plan_key_add"),
@@ -1307,7 +1319,7 @@ class Handler(BaseHTTPRequestHandler):
             # Whitelisted extensions only, resolved inside WEB_DIR -- no path traversal.
             if path.startswith("/") and ".." not in path:
                 rel = path.lstrip("/")
-                if rel.count(".") and rel.rsplit(".", 1)[-1] in ("css", "woff2", "svg", "png", "ico"):
+                if rel.count(".") and rel.rsplit(".", 1)[-1] in ("css", "js", "woff2", "svg", "png", "ico"):
                     candidate = os.path.normpath(os.path.join(WEB_DIR, rel))
                     if candidate.startswith(WEB_DIR + os.sep) and os.path.isfile(candidate):
                         # binary-safe: fonts are woff2, not text
@@ -1319,6 +1331,7 @@ class Handler(BaseHTTPRequestHandler):
                             body = None
                         if body is not None:
                             ctype = ("text/css; charset=utf-8" if rel.endswith(".css") else
+                                     "text/javascript; charset=utf-8" if rel.endswith(".js") else
                                      "font/woff2" if rel.endswith(".woff2") else
                                      "image/svg+xml" if rel.endswith(".svg") else
                                      "image/png" if rel.endswith(".png") else
@@ -2573,6 +2586,54 @@ class Handler(BaseHTTPRequestHandler):
                              "today": {"req": trow["req"] if trow else 0}}
             finally:
                 db.close()
+        if name in ("usage_query", "usage_export"):
+            def qraw(key, default=""):
+                vals = query.get(key) or [default]
+                return vals[0] if vals else default
+            try:
+                from_ts = int(qraw("from") or 0)
+                to_ts = int(qraw("to") or time.time())
+            except (TypeError, ValueError):
+                return 400, {"error": "from/to must be unix seconds"}
+            if not from_ts:
+                from_ts = int(to_ts) - 7 * 86400
+            group_by = [x.strip() for x in str(qraw("group_by") or "").split(",") if x.strip()]
+            time_group = str(qraw("time_group") or "none").lower()
+            if time_group not in ("none", "hour", "day"):
+                return 400, {"error": "time_group must be none, hour or day"}
+            filters = {}
+            for dim in mu.USAGE_QUERY_DIMS:
+                vals = []
+                for raw in query.get(dim, []) or []:
+                    vals.extend([x.strip() for x in str(raw).split(",") if x.strip()])
+                if vals:
+                    filters[dim] = vals
+            try:
+                tz_minutes = int(qraw("tz") or 0)
+                limit = int(qraw("limit") or 500)
+            except (TypeError, ValueError):
+                return 400, {"error": "tz/limit must be integers"}
+            with contextlib.suppress(Exception):
+                mu.usage_hourly_rollup(recent_hours=2)
+            try:
+                res = mu.usage_query(from_ts, to_ts, time_group=time_group,
+                                     group_by=group_by, filters=filters,
+                                     tz_minutes=tz_minutes, limit=limit)
+            except ValueError as exc:
+                return 400, {"error": str(exc)}
+            if name == "usage_export":
+                csv_text = mu.usage_csv_text(res)
+                payload = csv_text.encode("utf-8")
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition",
+                                 f'attachment; filename="dsh-mu-usage-{stamp}.csv"')
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return None
+            return 200, res
         if name == "plan_list":
             st = mu.load_state()
             plans = mu.list_plans()
@@ -3261,6 +3322,7 @@ def main(argv=None) -> int:
         _thread_cls(target=serve_resp, daemon=True).start()
         _thread_cls(target=_warm_doctor_cache, daemon=True).start()
         _thread_cls(target=_warm_channels_cache, daemon=True).start()
+        _thread_cls(target=_warm_usage_rollup, daemon=True).start()
         _thread_cls(target=_serve_resp_unix,
                     args=(os.environ.get("DSH_MU_RESP_SOCK") or "/run/dsh-mu/resp.sock",),
                     daemon=True).start()

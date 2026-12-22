@@ -6,6 +6,10 @@
 # 注意：这里必须用合并文件（真实条目 + 虚拟条目），只放虚拟条目时 Samba 连 root 都解析不出来，
 #       会报 "Failed to open .../secrets.tdb"（实测踩过）。
 set -e
+# /run is a tmpfs on Alpine; Samba needs this directory before it starts.
+# Without it smbd exits immediately and its supervisor respawns it forever,
+# leaving one msg.lock/PID file per attempt (which can exhaust the root inodes).
+mkdir -p /var/run/samba/ncalrpc
 export LD_PRELOAD=/usr/lib/libnss_wrapper.so
 export NSS_WRAPPER_PASSWD=/var/lib/dsh-mu/smb/vpasswd
 export NSS_WRAPPER_GROUP=/var/lib/dsh-mu/smb/vgroup

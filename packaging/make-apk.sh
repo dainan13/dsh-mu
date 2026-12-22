@@ -133,7 +133,7 @@ build_unsigned() {
 		/usr/local/lib/dsh-mu/provider-catalog/catalog.json
 	install_file 0644 "$SRC/admin/index.html" /usr/local/lib/dsh-mu/admin/index.html
 	# cockpit 的样式与字体（页面确认过的外观；后端按扩展名白名单静态服务）
-	for f in "$SRC"/admin/*.css; do
+	for f in "$SRC"/admin/*.css "$SRC"/admin/*.js; do
 		[ -f "$f" ] && install_file 0644 "$f" "/usr/local/lib/dsh-mu/admin/$(basename "$f")"
 	done
 	if [ -d "$SRC/admin/fonts" ]; then

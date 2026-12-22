@@ -123,6 +123,35 @@ CREATE INDEX IF NOT EXISTS usage_token_ts ON usage(token_id, ts);
 CREATE INDEX IF NOT EXISTS usage_session  ON usage(session_id);
 CREATE INDEX IF NOT EXISTS usage_plan_ts  ON usage(plan, ts);
 
+-- ── 小时汇总（长期分析；原始 usage 只保留最近 7 天）
+CREATE TABLE IF NOT EXISTS usage_hourly (
+  hour              INTEGER NOT NULL,      -- UTC 小时起点（unix 秒，向下取整到整点）
+  user              TEXT NOT NULL DEFAULT '',
+  instance          TEXT NOT NULL DEFAULT '',
+  provider          TEXT NOT NULL DEFAULT '',
+  plan              TEXT NOT NULL DEFAULT '',
+  model             TEXT NOT NULL DEFAULT '',
+  key_id            TEXT NOT NULL DEFAULT '',
+  requests          INTEGER NOT NULL DEFAULT 0,
+  errors            INTEGER NOT NULL DEFAULT 0,
+  timeouts          INTEGER NOT NULL DEFAULT 0,
+  prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+  completion_tokens INTEGER NOT NULL DEFAULT 0,
+  cached_tokens     INTEGER NOT NULL DEFAULT 0,
+  reasoning_tokens  INTEGER NOT NULL DEFAULT 0,
+  latency_ms_sum    INTEGER NOT NULL DEFAULT 0,
+  bytes_in          INTEGER NOT NULL DEFAULT 0,
+  bytes_out         INTEGER NOT NULL DEFAULT 0,
+  tool_calls        INTEGER NOT NULL DEFAULT 0,
+  images            INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (hour, user, instance, provider, plan, model, key_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS usage_hourly_inst_hour ON usage_hourly(instance, hour);
+CREATE INDEX IF NOT EXISTS usage_hourly_user_hour ON usage_hourly(user, hour);
+CREATE INDEX IF NOT EXISTS usage_hourly_model_hour ON usage_hourly(provider, model, hour);
+CREATE INDEX IF NOT EXISTS usage_hourly_plan_hour ON usage_hourly(plan, hour);
+CREATE INDEX IF NOT EXISTS usage_hourly_key_hour ON usage_hourly(key_id, hour);
+
 -- ── 会话/活动（"人到底用没用"：有请求≠在用；会话数、活跃时长更接近真相）
 CREATE TABLE IF NOT EXISTS sessions (
   id             TEXT PRIMARY KEY,     -- 网关会话 id（dshmu_session 的那个 id，不是 cookie 值）

@@ -58,7 +58,7 @@
 ```
 users / tokens / credentials / routes / kv      ← 身份与凭据（Phase A）
 usage（一次请求一行，**32 列**）                 ← 用量事实（Phase B）
-usage_daily（按 日·user·instance·provider·model·token_id 汇总，含 active_minutes/tool_calls/images）
+usage_hourly（1.9.378 起：按 UTC 小时·user/instance/provider/plan/model/key_id 永久汇总）
 sessions（会话：**只有存在网关会话 id 时才建行**；started_at / last_seen / requests / tokens / active_minutes / client / client_version / first_model / token_id）
 events（登录、插件安装/使用、扩展动作 —— "用没用"的非请求证据）
 prices（**本期不用**）
@@ -67,7 +67,7 @@ prices（**本期不用**）
 设计取舍：
 
 - `usage.plan` / `usage.model` / `usage.provider` 都是**快照**，不 join 实时表 → 套餐改名的历史不丢。
-- `usage_daily` 由 dsh-mud 定期 upsert（每 5 分钟跑增量），查询走它 → 便宜；对账时才扫 `usage`。
+- 1.9.378 起由 dsh-mud 维护 `usage_hourly`（查询前及后台增量），长期查询走它；原始 `usage` 明细保留 7 天后清理。旧的 `usage_daily` 表仅兼容保留，不再写入。
 - `events.detail` 只放短文本，明确禁止写 token/key/密码。
 - 1.9.377 起套餐可配置多把 key：key 本体保存在 `plans/<plan>.keys.json`（0600），
   健康状态/对话亲和存 `plan_key_state` / `plan_key_affinity`；`usage.key_id` 记录该请求

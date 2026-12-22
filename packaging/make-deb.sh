@@ -73,7 +73,7 @@ fi
 install_file 0644 "$SRC/provider-catalog/catalog.json" \
 	/usr/local/lib/dsh-mu/provider-catalog/catalog.json
 install_file 0644 "$SRC/admin/index.html" /usr/local/lib/dsh-mu/admin/index.html
-for f in "$SRC"/admin/*.css; do
+for f in "$SRC"/admin/*.css "$SRC"/admin/*.js; do
 	[ -f "$f" ] && install_file 0644 "$f" "/usr/local/lib/dsh-mu/admin/$(basename "$f")"
 done
 if [ -d "$SRC/admin/fonts" ]; then

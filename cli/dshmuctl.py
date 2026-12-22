@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import csv
 import fcntl
 import glob
 import getpass
@@ -21,6 +22,7 @@ import ipaddress
 import grp
 import hashlib
 import hmac
+import io
 import json
 import os
 import pwd
@@ -18272,6 +18274,279 @@ def reap_aborted_usage(older_than: int = 600, db=None) -> int:
     finally:
         if own:
             db.close()
+
+
+USAGE_RAW_RETENTION_DAYS = 7
+USAGE_QUERY_DIMS = ("instance", "user", "provider", "plan", "model", "key_id")
+USAGE_QUERY_METRICS = (
+    "requests", "errors", "error_rate", "timeouts",
+    "prompt_tokens", "completion_tokens", "cached_tokens", "reasoning_tokens",
+    "total_tokens", "avg_latency_ms", "latency_ms_sum",
+    "bytes_in", "bytes_out", "tool_calls", "images",
+)
+_USAGE_ROLLUP_LOCK = threading.Lock()
+
+
+def _usage_metric_select() -> str:
+    return (
+        "COALESCE(SUM(requests),0) AS requests,"
+        " COALESCE(SUM(errors),0) AS errors,"
+        " COALESCE(SUM(timeouts),0) AS timeouts,"
+        " COALESCE(SUM(prompt_tokens),0) AS prompt_tokens,"
+        " COALESCE(SUM(completion_tokens),0) AS completion_tokens,"
+        " COALESCE(SUM(cached_tokens),0) AS cached_tokens,"
+        " COALESCE(SUM(reasoning_tokens),0) AS reasoning_tokens,"
+        " COALESCE(SUM(latency_ms_sum),0) AS latency_ms_sum,"
+        " COALESCE(SUM(bytes_in),0) AS bytes_in,"
+        " COALESCE(SUM(bytes_out),0) AS bytes_out,"
+        " COALESCE(SUM(tool_calls),0) AS tool_calls,"
+        " COALESCE(SUM(images),0) AS images"
+    )
+
+
+def _usage_finish_metrics(row: dict) -> dict:
+    out = dict(row)
+    requests = int(out.get("requests") or 0)
+    out["total_tokens"] = int(out.get("prompt_tokens") or 0) + int(out.get("completion_tokens") or 0)
+    out["avg_latency_ms"] = round(float(out.get("latency_ms_sum") or 0) / requests, 2) if requests else 0
+    out["error_rate"] = round(float(out.get("errors") or 0) / requests, 4) if requests else 0
+    return out
+
+
+def _usage_recompute_hour(db, hour: int) -> None:
+    db.execute("DELETE FROM usage_hourly WHERE hour=?", (int(hour),))
+    db.execute(
+        "INSERT INTO usage_hourly("
+        "hour,user,instance,provider,plan,model,key_id,requests,errors,timeouts,"
+        "prompt_tokens,completion_tokens,cached_tokens,reasoning_tokens,latency_ms_sum,"
+        "bytes_in,bytes_out,tool_calls,images) "
+        "SELECT CAST(ts / 3600 AS INTEGER) * 3600 AS h,user,instance,provider,plan,model,key_id,"
+        " COUNT(*),"
+        " SUM(CASE WHEN status <> 'ok' OR aborted <> 0 THEN 1 ELSE 0 END),"
+        " SUM(CASE WHEN status = 'timeout' OR http_status = 504 THEN 1 ELSE 0 END),"
+        " SUM(prompt_tokens),SUM(completion_tokens),SUM(cached_tokens),SUM(reasoning_tokens),"
+        " SUM(latency_ms),SUM(bytes_in),SUM(bytes_out),SUM(tool_calls),SUM(image_inputs) "
+        "FROM usage WHERE ts >= ? AND ts < ? "
+        "GROUP BY h,user,instance,provider,plan,model,key_id",
+        (int(hour), int(hour) + 3600))
+
+
+def _usage_aggregate_sql(start: int, end: int) -> str:
+    return (
+        "INSERT INTO usage_hourly("
+        "hour,user,instance,provider,plan,model,key_id,requests,errors,timeouts,"
+        "prompt_tokens,completion_tokens,cached_tokens,reasoning_tokens,latency_ms_sum,"
+        "bytes_in,bytes_out,tool_calls,images) "
+        "SELECT CAST(ts / 3600 AS INTEGER) * 3600 AS h,user,instance,provider,plan,model,key_id,"
+        " COUNT(*),"
+        " SUM(CASE WHEN status <> 'ok' OR aborted <> 0 THEN 1 ELSE 0 END),"
+        " SUM(CASE WHEN status = 'timeout' OR http_status = 504 THEN 1 ELSE 0 END),"
+        " SUM(prompt_tokens),SUM(completion_tokens),SUM(cached_tokens),SUM(reasoning_tokens),"
+        " SUM(latency_ms),SUM(bytes_in),SUM(bytes_out),SUM(tool_calls),SUM(image_inputs) "
+        "FROM usage WHERE ts >= ? AND ts < ? "
+        "GROUP BY h,user,instance,provider,plan,model,key_id"
+    )
+
+
+def usage_hourly_rollup(recent_hours: int = 2, now: int | None = None,
+                        db=None, purge: bool = True) -> dict:
+    """Maintain usage_hourly and purge raw rows after the 7-day detail window.
+
+    - First run: backfill all existing raw rows into usage_hourly.
+    - Later runs: recompute newly closed hours, then the last few completed hours
+      and the current hour (bounded work; catches late end updates).
+    - Raw rows older than 7 days are removed only after their hour was rolled up.
+    """
+    if not _USAGE_ROLLUP_LOCK.acquire(timeout=30):
+        return {"skipped": True}
+    own = db is None
+    db = db or state_db_connect()
+    try:
+        now = int(now or time.time())
+        now_hour = (now // 3600) * 3600
+        def kv_get(key, default=None):
+            row = db.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
+            return row["v"] if row else default
+        def kv_set(key, value):
+            db.execute("INSERT INTO kv(k,v) VALUES (?,?)"
+                       " ON CONFLICT(k) DO UPDATE SET v=excluded.v", (key, str(value)))
+        ready = kv_get("usage_hourly_ready")
+        if not ready:
+            db.execute("DELETE FROM usage_hourly")
+            rows = db.execute("SELECT MIN(ts) lo, MAX(ts) hi FROM usage").fetchone()
+            if rows and rows["lo"] is not None:
+                hi = int(rows["hi"]) + 1
+                db.execute(_usage_aggregate_sql(0, hi), (0, hi))
+            through = max(0, now_hour - 3600)
+            kv_set("usage_hourly_ready", "1")
+            kv_set("usage_hourly_through", through)
+        else:
+            try:
+                through = int(kv_get("usage_hourly_through") or (now_hour - 3600))
+            except (TypeError, ValueError):
+                through = now_hour - 3600
+            # Catch up every whole hour that has not been processed yet.
+            while through + 3600 <= now_hour - 3600:
+                through += 3600
+                _usage_recompute_hour(db, through)
+            # Recompute a small overlap window every time (late response ends,
+            # reap_aborted_usage updates, current unfinished hour).
+            first = max(0, now_hour - 3600 * max(1, int(recent_hours)))
+            for h in range(first, now_hour + 3600, 3600):
+                _usage_recompute_hour(db, h)
+            if through < now_hour - 3600:
+                through = now_hour - 3600
+            kv_set("usage_hourly_through", through)
+        removed = 0
+        if purge:
+            cutoff = now - USAGE_RAW_RETENTION_DAYS * 86400
+            cur = db.execute("DELETE FROM usage WHERE ts < ?", (cutoff,))
+            removed = cur.rowcount or 0
+        db.commit()
+        return {"ok": True, "through": through, "raw_removed": removed}
+    except Exception:
+        with contextlib.suppress(Exception):
+            db.rollback()
+        raise
+    finally:
+        if own:
+            db.close()
+        _USAGE_ROLLUP_LOCK.release()
+
+
+def _usage_filter_values(filters: dict | None, dim: str) -> list[str]:
+    raw = (filters or {}).get(dim) or []
+    if isinstance(raw, str):
+        raw = [raw]
+    out = []
+    for item in raw:
+        for piece in str(item or "").split(","):
+            piece = piece.strip()
+            if piece and piece not in out:
+                out.append(piece)
+    return out
+
+
+def usage_facets(from_ts: int, to_ts: int, db=None) -> dict:
+    own = db is None
+    db = db or state_db_connect()
+    try:
+        lo = max(0, int(from_ts))
+        hi = max(lo, int(to_ts))
+        out = {}
+        for dim in USAGE_QUERY_DIMS:
+            rows = db.execute(
+                f"SELECT DISTINCT {dim} AS v FROM usage_hourly"
+                f" WHERE hour >= ? AND hour < ? ORDER BY v LIMIT 300",
+                (lo, hi)).fetchall()
+            out[dim] = [str(r["v"] or "") for r in rows]
+        return out
+    finally:
+        if own:
+            db.close()
+
+
+def usage_query(from_ts: int, to_ts: int, *, time_group: str = "none",
+                group_by: list[str] | None = None,
+                filters: dict | None = None, tz_minutes: int = 0,
+                limit: int = 500, db=None) -> dict:
+    """Flexible hourly query behind the admin BI usage page."""
+    if time_group not in ("none", "hour", "day"):
+        raise ValueError("time_group must be none, hour or day")
+    lo = max(0, int(from_ts))
+    hi = int(to_ts)
+    if hi <= lo:
+        raise ValueError("to must be after from")
+    dims = []
+    for raw in group_by or []:
+        dim = str(raw or "").strip()
+        if dim and dim not in USAGE_QUERY_DIMS:
+            raise ValueError(f"unknown group_by dimension: {dim}")
+        if dim and dim not in dims:
+            dims.append(dim)
+    if len(dims) > 4:
+        raise ValueError("at most 4 group_by dimensions")
+    try:
+        tz_minutes = max(-840, min(840, int(tz_minutes or 0)))
+    except (TypeError, ValueError):
+        tz_minutes = 0
+    own = db is None
+    db = db or state_db_connect()
+    try:
+        select_parts = []
+        select_params = []
+        group_parts = []
+        if time_group == "hour":
+            select_parts.append("hour AS bucket")
+            group_parts.append("bucket")
+        elif time_group == "day":
+            select_parts.append("date(hour + ?, 'unixepoch') AS bucket")
+            select_params.append(tz_minutes * 60)
+            group_parts.append("bucket")
+        for dim in dims:
+            select_parts.append(dim)
+            group_parts.append(dim)
+        select_parts.append(_usage_metric_select())
+        where = ["hour >= ?", "hour < ?"]
+        where_params = [lo, hi]
+        for dim in USAGE_QUERY_DIMS:
+            vals = _usage_filter_values(filters, dim)
+            if vals:
+                where.append(f"{dim} IN ({','.join('?' for _ in vals)})")
+                where_params.extend(vals)
+        sql = f"SELECT {', '.join(select_parts)} FROM usage_hourly WHERE {' AND '.join(where)}"
+        if group_parts:
+            sql += f" GROUP BY {', '.join(group_parts)}"
+            if time_group in ("hour", "day"):
+                sql += " ORDER BY bucket ASC, requests DESC"
+            else:
+                sql += " ORDER BY requests DESC"
+        sql += " LIMIT ?"
+        lim = max(1, min(5000, int(limit or 500)))
+        rows = db.execute(sql, (*select_params, *where_params, lim + 1)).fetchall()
+        truncated = len(rows) > lim
+        rows = rows[:lim]
+        summary_row = db.execute(
+            f"SELECT {_usage_metric_select()} FROM usage_hourly"
+            f" WHERE {' AND '.join(where)}", tuple(where_params)).fetchone()
+        summary = _usage_finish_metrics(dict(summary_row)) if summary_row else {}
+        out_rows = [_usage_finish_metrics(dict(r)) for r in rows]
+        return {"from": lo, "to": hi, "time_group": time_group,
+                "group_by": dims, "summary": summary, "rows": out_rows,
+                "truncated": truncated,
+                "facets": usage_facets(lo, hi, db=db)}
+    finally:
+        if own:
+            db.close()
+
+
+def usage_csv_text(result: dict) -> str:
+    """CSV for the current query result (safe fields only; no secrets)."""
+    rows = result.get("rows") or []
+    time_group = result.get("time_group") or "none"
+    dims = list(result.get("group_by") or [])
+    header = []
+    if time_group != "none":
+        header.append("bucket")
+    header.extend(dims)
+    metric_cols = ["requests", "errors", "error_rate", "timeouts",
+                   "prompt_tokens", "completion_tokens", "cached_tokens",
+                   "reasoning_tokens", "total_tokens", "avg_latency_ms",
+                   "bytes_in", "bytes_out", "tool_calls", "images"]
+    header.extend(metric_cols)
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(header)
+    for row in rows:
+        vals = []
+        if time_group != "none":
+            vals.append(row.get("bucket", ""))
+        for dim in dims:
+            vals.append(row.get(dim, ""))
+        for col in metric_cols:
+            vals.append(row.get(col, ""))
+        writer.writerow(vals)
+    return "\ufeff" + out.getvalue()
 
 
 def resp_ping(port: int = 8098, timeout: float = 2.0) -> bool:
