@@ -279,35 +279,253 @@ function _M.decode_session(value)
 	return payload
 end
 
+-- ------------------------------------------------------- optional ForwardAuth
+--
+-- The gateway can delegate authentication to an external ForwardAuth service.
+-- It sends a GET subrequest with the original request metadata and cookies, and
+-- accepts a 2xx response whose configured user header maps to an EXISTING
+-- platform account. No account is ever auto-created. A valid local signed
+-- session still wins, so the local password login remains a break-glass path.
+
+local function response_header(headers, name)
+	if type(headers) ~= "table" or not name or name == "" then return nil end
+	local want = tostring(name):lower()
+	for k, v in pairs(headers) do
+		if type(k) == "string" and k:lower() == want then
+			if type(v) == "table" then return v[1] end
+			return v
+		end
+	end
+	return nil
+end
+
+local function relay_set_cookie(headers)
+	local sc = response_header(headers, "Set-Cookie")
+	if not sc then return end
+	local incoming = type(sc) == "table" and sc or { sc }
+	local current = ngx.header["Set-Cookie"]
+	if not current then
+		ngx.header["Set-Cookie"] = incoming
+		return
+	end
+	if type(current) ~= "table" then current = { current } end
+	for _, value in ipairs(incoming) do current[#current + 1] = value end
+	ngx.header["Set-Cookie"] = current
+end
+
+function _M.forward_auth_configured()
+	local cfg = _M.config() or {}
+	return tostring(cfg.forward_auth_url or "") ~= ""
+end
+
+--- Build the browser-visible login URL. A literal {next} placeholder is replaced
+-- with the URL-encoded original target; without one, next=... is appended.
+function _M.forward_auth_login_url(next_)
+	local cfg = _M.config() or {}
+	local url = tostring(cfg.forward_auth_login_url or "")
+	if url == "" then return nil end
+	next_ = next_ or "/"
+	local encoded = ngx.escape_uri(next_)
+	if url:find("{next}", 1, true) then
+		return (url:gsub("{next}", function() return encoded end))
+	end
+	if url:find("{next_raw}", 1, true) then
+		-- Deliberately unescaped placeholder for auth services that need a
+		-- different encoding rule; documented as advanced usage.
+		return (url:gsub("{next_raw}", function() return next_ end))
+	end
+	return url .. (url:find("?", 1, true) and "&" or "?") .. "next=" .. encoded
+end
+
+local function forward_auth_state()
+	local uri = ngx.var.uri or "/"
+	if uri == "/login" or uri == "/logout" then return nil end
+	local cfg = _M.config() or {}
+	local url = tostring(cfg.forward_auth_url or "")
+	if url == "" then return nil end
+	local cached = ngx.ctx.forward_auth
+	if cached then return cached end
+
+	local state = { result = "error" }
+	ngx.ctx.forward_auth = state
+
+	local ok, http = pcall(require, "resty.http")
+	if not ok or type(http) ~= "table" then
+		ngx.log(ngx.WARN, "dshmu: forward auth skipped: resty.http unavailable")
+		return state
+	end
+	local httpc = http.new()
+	if not httpc then return state end
+
+	local method = ngx.req.get_method()
+	local request_uri = ngx.var.request_uri or "/"
+	local host = ngx.var.http_host or ngx.var.host or ""
+	local scheme = ngx.var.scheme or "http"
+	local headers = {
+		["X-Forwarded-Method"] = method,
+		["X-Forwarded-Uri"] = request_uri,
+		["X-Forwarded-Host"] = host,
+		["X-Forwarded-Proto"] = scheme,
+		["X-Original-Method"] = method,
+		["X-Original-URL"] = scheme .. "://" .. host .. request_uri,
+		["X-Forwarded-For"] = ngx.var.remote_addr or "",
+	}
+	local incoming = ngx.req.get_headers() or {}
+	local passthrough = {
+		cookie = "Cookie", authorization = "Authorization", accept = "Accept",
+		["user-agent"] = "User-Agent",
+	}
+	for lower, name in pairs(passthrough) do
+		local value = incoming[lower]
+		if value ~= nil and value ~= "" then headers[name] = value end
+	end
+
+	local timeout = tonumber(cfg.forward_auth_timeout_ms or 3000) or 3000
+	if timeout < 100 then timeout = 100 end
+	if timeout > 15000 then timeout = 15000 end
+	httpc:set_timeout(timeout)
+	local u_scheme, u_host = url:match("^(https?)://%[([^%]]+)%]")
+	if not u_scheme then u_scheme, u_host = url:match("^(https?)://([^/:]+)") end
+	local res, err = httpc:request_uri(url, {
+		method = "GET",
+		headers = headers,
+		ssl_verify = (u_scheme == "https"),
+		ssl_server_name = u_host,
+	})
+	if not res then
+		ngx.log(ngx.WARN, "dshmu: forward auth request failed: ", tostring(err))
+		return state
+	end
+	relay_set_cookie(res.headers)
+	local status = tonumber(res.status) or 0
+	local location = response_header(res.headers, "Location")
+	if location and location ~= "" then state.location = location end
+
+	if status >= 200 and status < 300 then
+		local name = response_header(res.headers, cfg.forward_auth_user_header or "Remote-User")
+		name = name and tostring(name):match("^%s*(.-)%s*$") or ""
+		if name == "" then
+			state.result = "no_user"
+			return state
+		end
+		local key = name
+		local u = _M.user(key)
+		if not u then
+			key = name:lower()
+			u = _M.user(key)
+		end
+		if not u then
+			state.result = "no_user"
+			return state
+		end
+		if not u.enabled then
+			state.result = "disabled"
+			return state
+		end
+		state.result = "ok"
+		state.name = key
+		state.user = u
+		return state
+	end
+	if status == 401 then
+		state.result = "unauthorized"
+		return state
+	end
+	if status == 403 then
+		state.result = "denied"
+		return state
+	end
+	if status >= 300 and status < 400 then
+		state.result = "unauthorized"
+		return state
+	end
+	ngx.log(ngx.WARN, "dshmu: forward auth returned HTTP ", tostring(status))
+	return state
+end
+
+function _M.auth_denied(reason)
+	return reason == "forward_auth_denied" or reason == "forward_auth_no_user"
+		or reason == "forward_auth_disabled"
+end
+
+--- Where an unauthenticated browser should go. A 401 from ForwardAuth goes to
+-- the configured external login; a service error falls back to the local login
+-- page (so a broken IdP does not lock out the break-glass account).
+function _M.login_redirect(next_)
+	local state = ngx.ctx.forward_auth
+	if state and state.location and state.location ~= "" then return state.location end
+	if state and state.result == "unauthorized" then
+		local url = _M.forward_auth_login_url(next_)
+		if url then return url end
+	end
+	local target = "/login?next=" .. ngx.escape_uri(_M.safe_next(next_))
+	if state and (state.result == "denied" or state.result == "no_user"
+		or state.result == "disabled" or state.result == "error") then
+		target = target .. "&auth_error=" .. ngx.escape_uri(state.result)
+	end
+	return target
+end
+
+local function forward_auth_user()
+	local state = forward_auth_state()
+	if not state then return nil, nil, nil end
+	if state.result == "ok" then return state.name, state.user, nil end
+	if state.result == "unauthorized" then return nil, nil, "forward_auth" end
+	if state.result == "denied" then return nil, nil, "forward_auth_denied" end
+	if state.result == "no_user" then return nil, nil, "forward_auth_no_user" end
+	if state.result == "disabled" then return nil, nil, "forward_auth_disabled" end
+	return nil, nil, "forward_auth_error"
+end
+
 --- Verify the caller's session.
 -- @return username, user record, error reason
 function _M.current_user()
 	local raw = ngx.var["cookie_" .. SESSION_COOKIE]
-	if not raw then return nil, nil, "missing" end
-	local payload = _M.decode_session(raw)
-	if not payload then return nil, nil, "invalid" end
-	local now = ngx.time()
-	if not (tonumber(payload.exp) and payload.exp > now and payload.iat <= now) then
-		return nil, nil, "expired"
-	end
-	local u = _M.user(payload.u)
-	if not u then return nil, nil, "unknown" end
-	if not u.enabled then return nil, nil, "disabled" end
-	if tonumber(u.epoch or 0) ~= tonumber(payload.e) then return nil, nil, "stale" end
-	-- Optional idle timeout (0 = off): a session unused for longer than the window
-	-- is dropped even though the signed cookie has not expired yet.
-	local idle_min = tonumber((_M.config() or {}).session_idle_minutes or 0) or 0
-	if idle_min > 0 and payload.sid then
-		local d = ngx.shared.dshmu
-		local key = "seen:" .. tostring(payload.sid)
-		local seen = tonumber(d:get(key) or 0)
-		if seen > 0 and (now - seen) > idle_min * 60 then
-			d:delete(key)
-			return nil, nil, "idle"
+	local local_reason = "missing"
+	if raw then
+		local payload = _M.decode_session(raw)
+		if not payload then
+			local_reason = "invalid"
+		else
+			local now = ngx.time()
+			if not (tonumber(payload.exp) and payload.exp > now and payload.iat <= now) then
+				local_reason = "expired"
+			else
+				local u = _M.user(payload.u)
+				if not u then
+					local_reason = "unknown"
+				elseif not u.enabled then
+					local_reason = "disabled"
+				elseif tonumber(u.epoch or 0) ~= tonumber(payload.e) then
+					local_reason = "stale"
+				else
+					-- Optional idle timeout (0 = off): a session unused for longer than the window
+					-- is dropped even though the signed cookie has not expired yet.
+					local idle_min = tonumber((_M.config() or {}).session_idle_minutes or 0) or 0
+					local idle = false
+					if idle_min > 0 and payload.sid then
+						local d = ngx.shared.dshmu
+						local key = "seen:" .. tostring(payload.sid)
+						local seen = tonumber(d:get(key) or 0)
+						if seen > 0 and (now - seen) > idle_min * 60 then
+							d:delete(key)
+							idle = true
+						else
+							d:set(key, now, math.max(idle_min * 60 * 2, 3600))
+						end
+					end
+					if not idle then return payload.u, u, nil end
+					local_reason = "idle"
+				end
+			end
 		end
-		d:set(key, now, math.max(idle_min * 60 * 2, 3600))
 	end
-	return payload.u, u, nil
+	-- No usable local session: optional external ForwardAuth. A valid local
+	-- session above deliberately skips it, keeping local password login as the
+	-- break-glass path (for example when the external IdP is down).
+	local fname, fu, freason = forward_auth_user()
+	if fname then return fname, fu, nil end
+	return nil, nil, freason or local_reason
 end
 
 function _M.issue_session(username, u, days)

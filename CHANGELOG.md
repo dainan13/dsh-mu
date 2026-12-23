@@ -3,6 +3,21 @@
      不要写机器名/IP/客户信息/验证数字/日志路径。
      判断方法：这句话换成任何一台机器还成立吗？不成立就不写在这里。 -->
 
+## 1.9.379（阶段 3.5：ForwardAuth 外部认证）
+
+- 网关支持可选的 **ForwardAuth** 外部认证（配置 `forward_auth_url` 后启用）：
+  - 对受保护请求，以 GET 调用外部认证地址，转发原始 `Cookie` / `Authorization` /
+    `X-Forwarded-*` / `X-Original-*`；2xx 表示放行。
+  - 从可配置的响应头（默认 `Remote-User`）读取用户名，映射到**已有平台账号**；
+    不自动建号，找不到账号、账号禁用或外部拒绝时返回 403。
+  - 未登录浏览器跳转到 `forward_auth_login_url`（支持 `{next}` 占位符，未写时自动追加
+    `next=`）；API 请求返回 JSON 401；外部认证服务故障或超时回落到本地登录页。
+  - 本地密码登录继续保留；`forward_auth_logout_url` 用于退出时跳转外部登出。
+  - 管理台「配置」新增「外部认证（ForwardAuth）」分组，可配置地址、登录/登出地址、
+    用户名响应头和超时；`dsh-muctl config` 同样可用。
+- 阶段 3.5 的内建 OIDC/LDAP 和会话管理页暂缓，当前按 ForwardAuth 方式对接外部身份。
+- 文档：新增 `docs/38-ForwardAuth接入.md`，更新 `docs/26` 阶段 3.5 状态。
+
 ## 1.9.378（阶段 3：E 用量读取改进）
 
 - 新增 `usage_hourly` 小时汇总表：按 UTC 小时和 user/instance/provider/plan/model/key_id
@@ -504,7 +519,7 @@
 - 修法一：opencode 类套餐的 route 名改为 `<provider>-<短哈希>` ✓（前缀保留 ✓ 多账号不撞 ✓）。
 - 修法二：给 `dsh-llm-pi-ai` 的 `buildProvider` 打一个**幂等、带标记、可逆**的补丁 ✓：
   provider id 以 `opencode` 开头时用 pi-ai 自己的包装函数包一层 ✓
-  （`dsh-muctl config set opencode_session false` 可关 ✓）。
+  （`dsh-muctl config opencode_session false` 可关 ✓）。
 - 实测：`oc1111111111111 · chat` → `DeepSeek V4.1 Flash` 正常回复 ✓（16 秒 / 18.1K tok ✓）。
 
 ## 0.79.2（干净安装修复：默认 bundles + 旧 patch 键名 + 重装手册）

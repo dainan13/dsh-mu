@@ -85,9 +85,12 @@ end
 -- 会话通道（浏览器）
 local name, u, reason = mu.current_user()
 if not name then
+	if mu.auth_denied(reason) then
+		return deny(403, "forward auth denied: " .. tostring(reason))
+	end
 	local accept = ngx.var.http_accept or ""
 	if accept:find("text/html", 1, true) then
-		return ngx.redirect("/login?next=" .. ngx.escape_uri(mu.safe_next(ngx.var.request_uri)), 302)
+		return ngx.redirect(mu.login_redirect(mu.safe_next(ngx.var.request_uri)), 302)
 	end
 	ngx.status = 401
 	ngx.header["Content-Type"] = "application/json; charset=utf-8"

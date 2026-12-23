@@ -93,6 +93,17 @@ local name, u, reason = mu.current_user()
 if not name then
 	local uri = ngx.var.uri or "/"
 	local accept = ngx.var.http_accept or ""
+	if mu.auth_denied(reason) then
+		if uri:sub(1, 5) == "/api/" or accept:find("application/json", 1, true) then
+			ngx.status = 403
+			ngx.header["Content-Type"] = "application/json; charset=utf-8"
+			ngx.header["Cache-Control"] = "no-store"
+			ngx.say('{"error":"forbidden","reason":"' .. tostring(reason) .. '"}')
+			return ngx.exit(403)
+		end
+		return err_page(403, "外部认证未通过",
+			"ForwardAuth 没有返回可用的平台账号（" .. esc(tostring(reason)) .. "）。")
+	end
 	if uri:sub(1, 5) == "/api/" or accept:find("application/json", 1, true) then
 		ngx.status = 401
 		ngx.header["Content-Type"] = "application/json; charset=utf-8"
@@ -101,7 +112,7 @@ if not name then
 		return ngx.exit(401)
 	end
 	local next_ = mu.safe_next(ngx.var.request_uri)
-	return ngx.redirect("/login?next=" .. ngx.escape_uri(next_), 302)
+	return ngx.redirect(mu.login_redirect(next_), 302)
 end
 
 local inst_name = u.instance

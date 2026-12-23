@@ -6,4 +6,13 @@ ngx.header["Set-Cookie"] = {
 	mu.clear_cookie(mu.CSRF_COOKIE),
 }
 ngx.header["Cache-Control"] = "no-store"
-return ngx.redirect("/login", 302)
+local cfg = mu.config() or {}
+local target = "/login"
+-- A local session cannot clear the identity provider's own cookie. When an
+-- external logout URL is configured, prefer it so the next request does not
+-- silently sign the user back in.
+if tostring(cfg.forward_auth_url or "") ~= ""
+	and tostring(cfg.forward_auth_logout_url or "") ~= "" then
+	target = tostring(cfg.forward_auth_logout_url)
+end
+return ngx.redirect(target, 302)

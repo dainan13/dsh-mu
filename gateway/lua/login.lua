@@ -19,6 +19,7 @@ local function page(next_, error, username)
 		csrf = mu.random_hex(16)
 		ngx.header["Set-Cookie"] = mu.cookie(mu.CSRF_COOKIE, csrf, 3600)
 	end
+	local sso = mu.forward_auth_login_url(next_)
 	return ([[<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -70,6 +71,12 @@ local function page(next_, error, username)
       <button class="btn primary block" id="go" type="submit">进入实例 · ENTER</button>
       <p class="hint">登录后进入你自己的隔离实例 · isolated instance</p>
     </form>
+    ]] .. (sso and ([[
+    <div style="max-width:420px;margin:14px auto 0;text-align:center">
+      <a class="btn block" href="]] .. esc(sso) .. [[">使用外部登录 · SSO</a>
+      <p class="hint" style="margin-top:8px">本地账号登录保留，外部登录服务不可用时可从这里进入</p>
+    </div>
+    ]]) or "") .. [[
   </main>
 
   <footer class="rails">
@@ -113,7 +120,18 @@ if method == "GET" then
 	-- already signed in? go straight through
 	local name = mu.current_user()
 	if name then return ngx.redirect(next_, 302) end
-	return reply(page(next_), 200)
+	local auth_error = tostring(ngx.var.arg_auth_error or "")
+	local msg = nil
+	if auth_error == "no_user" then
+		msg = "外部认证成功，但找不到对应的平台账号；请先让管理员创建同名账号"
+	elseif auth_error == "denied" then
+		msg = "外部认证服务拒绝了本次登录"
+	elseif auth_error == "disabled" then
+		msg = "该平台账号已被禁用"
+	elseif auth_error == "error" then
+		msg = "外部认证暂时不可用，请使用本地账号登录"
+	end
+	return reply(page(next_, msg), 200)
 end
 
 if method ~= "POST" then

@@ -48,6 +48,9 @@ end
 
 local name, u, reason = mu.current_user()
 if not name then
+	if mu.auth_denied(reason) then
+		return json(403, { error = "forbidden", reason = reason })
+	end
 	return json(401, { error = "unauthorized", reason = reason or "missing" })
 end
 

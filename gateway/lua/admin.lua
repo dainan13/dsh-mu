@@ -68,6 +68,10 @@ end
 
 local name, u, reason = mu.current_user()
 if not name then
+	if mu.auth_denied(reason) then
+		return err_page(403, "外部认证未通过",
+			"ForwardAuth 没有返回可用的平台账号（" .. esc(tostring(reason)) .. "）。")
+	end
 	if wants_json() then
 		ngx.status = 401
 		ngx.header["Content-Type"] = "application/json; charset=utf-8"
@@ -75,7 +79,7 @@ if not name then
 		ngx.say(cjson.encode({ error = "unauthorized", reason = tostring(reason or "missing") }))
 		return ngx.exit(401)
 	end
-	return ngx.redirect("/login?next=" .. ngx.escape_uri(mu.safe_next(ngx.var.request_uri)), 302)
+	return ngx.redirect(mu.login_redirect(mu.safe_next(ngx.var.request_uri)), 302)
 end
 
 if (u.role or "user") ~= "admin" then
