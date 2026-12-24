@@ -851,6 +851,8 @@ ROUTES: list[tuple[str, re.Pattern, str]] = [
     ("GET", re.compile(r"^/api/me/plans$"), "me_plans_get"),
     ("POST", re.compile(r"^/api/me/plans$"), "me_plan_action"),
     ("GET", re.compile(r"^/api/doctor-summary$"), "doctor_summary"),
+    ("GET", re.compile(r"^/api/assistant/status$"), "assistant_status"),
+    ("POST", re.compile(r"^/api/assistant/ask$"), "assistant_ask"),
     ("GET", re.compile(r"^/api/runtimes$"), "runtime_list"),
     ("POST", re.compile(r"^/api/runtimes/install$"), "runtime_install"),
     ("POST", re.compile(r"^/api/runtimes/activate$"), "runtime_activate"),
@@ -2796,6 +2798,31 @@ class Handler(BaseHTTPRequestHandler):
         if name == "health":
             return 200, {"ok": True, "version": VERSION, "uptime_s": int(time.time() - STARTED),
                          "token_required": os.path.exists(TOKEN_PATH)}
+        if name == "assistant_status":
+            return 200, mu.assistant_status(mu.load_state())
+        if name == "assistant_ask":
+            question = str(body.get("question") or "").strip()
+            instance = str(body.get("instance") or "").strip()
+            plan = str(body.get("plan") or "").strip()
+            model = str(body.get("model") or "").strip()
+            if not question:
+                return 400, {"error": "question required"}
+            if len(question) > 2000:
+                return 400, {"error": "question too long (max 2000 chars)"}
+            st = mu.load_state()
+            # Reuse the doctor cache: the assistant must not add a new online probe
+            # to the request path just because it explains a failure.
+            doctor_rows = doctor_cached(st)
+            result = mu.assistant_answer(question, instance=instance, plan=plan,
+                                         model=model, doctor_rows=doctor_rows,
+                                         actor=actor, st=st)
+            audit(actor or "unknown", "assistant.ask", instance,
+                  {"ok": bool(result.get("ok")), "chars": len(question),
+                   "plan": result.get("plan") or plan,
+                   "model": result.get("model") or model,
+                   "error": (result.get("error") or "")[:200]},
+                  ip or "")
+            return 200, result
         if name == "doctor":
             st = mu.load_state()
             refresh = str((query.get("refresh") or ["0"])[0]).lower() in ("1", "true", "yes")

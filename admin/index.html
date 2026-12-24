@@ -175,6 +175,7 @@ html.wiring .side-stack .flags { visibility: hidden; }
     <div class="rail-group">平台</div>
     <a class="rail-item" href="#platform" title="平台" data-nav="platform"><svg class="i"><use href="#i-sliders"/></svg><span class="label">平台</span></a>
     <a class="rail-item" href="#doctor" title="自检" data-nav="doctor"><svg class="i"><use href="#i-pulse"/></svg><span class="label">自检</span><span class="count warn" id="railDoctorCount" hidden></span></a>
+    <a class="rail-item" href="#assistant" title="AI 助手" data-nav="assistant"><svg class="i"><use href="#i-spark"/></svg><span class="label">AI 助手</span></a>
     <a class="rail-item" href="#audit" title="审计" data-nav="audit"><svg class="i"><use href="#i-list"/></svg><span class="label">审计</span></a>
 
     <div class="rail-foot">
@@ -1553,7 +1554,64 @@ html.wiring .side-stack .flags { visibility: hidden; }
 
       </section>
 
-      <!-- ───────────────────────── 11 审计 ───────────────────────── -->
+      <!-- ───────────────────────── 11 AI 助手 ───────────────────────── -->
+      <section class="view" id="v-assistant" aria-labelledby="t-assistant" hidden>
+        <div class="page-head">
+          <div class="titles">
+            <h1 class="page-title" id="t-assistant">AI 助手</h1>
+            <p class="page-sub">读取自检、事件、日志和资源观察来诊断；管理员开启对应技能开关后，也可执行实例、用户、套餐和平台配置操作，所有技能调用写审计。</p>
+          </div>
+        </div>
+        <div class="panel" style="margin-bottom:16px">
+          <div class="panel-head"><h2>技能开关</h2><span class="sub">只读技能始终可用；变更类默认关闭，开启后助手调用会写审计。</span></div>
+          <div class="panel-body">
+            <div id="assistantPolicies" class="row" style="gap:14px 20px;flex-wrap:wrap"></div>
+          </div>
+        </div>
+        <div class="panel" style="margin-bottom:16px">
+          <div class="panel-head"><h2>提问</h2><span class="sub" id="assistantStatus">读取模型套餐…</span></div>
+          <div class="panel-body">
+            <div class="row" style="gap:12px;align-items:end;flex-wrap:wrap">
+              <label class="field" style="min-width:210px;flex:1 1 250px"><span class="label">模型套餐</span>
+                <select class="input" id="assistantPlan"></select></label>
+              <label class="field" style="min-width:160px;flex:1 1 190px"><span class="label">模型</span>
+                <select class="input" id="assistantModel"></select></label>
+              <label class="field" style="min-width:190px;flex:1 1 220px"><span class="label">聚焦实例（可选）</span>
+                <select class="input" id="assistantInst"><option value="">全部实例</option></select></label>
+              <div class="row" style="gap:6px;flex-wrap:wrap;padding-bottom:1px">
+                <button class="btn sm ghost" type="button" data-assistant-quick="这台实例为什么起不来？">这台为什么起不来</button>
+                <button class="btn sm ghost" type="button" data-assistant-quick="今天谁重启过？">今天谁重启过</button>
+                <button class="btn sm ghost" type="button" data-assistant-quick="最近有哪些资源观察？">最近有哪些资源观察</button>
+              </div>
+            </div>
+            <label class="field" style="margin-top:10px"><span class="label">问题</span>
+              <textarea class="input" id="assistantQuestion" rows="3" placeholder="例如：这个实例为什么起不来？最近哪些实例被重启过？"></textarea></label>
+            <div class="row" style="margin-top:10px;align-items:center">
+              <button class="btn primary" id="assistantAsk" type="button">询问助手</button>
+              <span class="hint" id="assistantHint">模型来自「模型套餐」；只读技能直接执行，变更需开启对应开关并写审计。</span>
+            </div>
+          </div>
+        </div>
+        <div class="panel" id="assistantResultPanel" hidden>
+          <div class="panel-head"><h2>回答</h2><span class="sub" id="assistantMeta"></span></div>
+          <div class="panel-body" id="assistantAnswer" style="white-space:pre-wrap;line-height:1.75"></div>
+          <div class="panel-body" style="padding-top:0" id="assistantActions" hidden>
+            <div class="strong" style="margin-bottom:8px">执行记录</div>
+            <div id="assistantActionBody" class="faint" style="white-space:pre-wrap;font-size:12px;line-height:18px"></div>
+          </div>
+          <details class="panel-body" id="assistantEvidencePanel" style="padding-top:0" hidden>
+            <summary class="strong" style="cursor:pointer">查看证据 <span class="faint" id="assistantEvidenceCount"></span></summary>
+            <div class="panel-scroll" style="max-height:360px;margin-top:8px">
+              <table class="data compact">
+                <thead><tr><th>编号</th><th>类型</th><th>内容</th><th>链接</th></tr></thead>
+                <tbody id="assistantEvidence"></tbody>
+              </table>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- ───────────────────────── 12 审计 ───────────────────────── -->
       <section class="view" id="v-audit" aria-labelledby="t-audit" hidden>
         <div class="page-head">
           <div class="titles">
@@ -1702,7 +1760,7 @@ const TITLES = {
   overview: '概览', users: '用户', instances: '实例', logs: '实例日志',
   providers: '模型接入', plans: '模型套餐', private: '私有模型', runtime: '运行时', usage: '用量', plugins: '插件',
   extpage: '扩展页面', ext: '扩展管理',
-  platform: '平台', doctor: '自检', audit: '审计',
+  platform: '平台', doctor: '自检', audit: '审计', assistant: 'AI 助手',
 };
 
 /* ── 路由：hash 决定视图，支持子路径（#extssh/resources/r-01） ────── */
@@ -4955,6 +5013,7 @@ function wireDoctorBadge(summary) {
     if (on('v-ext')) add(window.syncExt);
     if (on('v-platform')) add(window.wirePlatform);
     if (on('v-doctor')) add(window.wireDoctor);
+    if (on('v-assistant')) add(window.wireAssistant);
     if (on('v-audit')) { add(window.wireAudit); add(window.loadEvents ? window.loadEvents() : Promise.resolve()); add(window.loadUpgradeJob ? window.loadUpgradeJob() : Promise.resolve()); }
     if (jobs.length) {
       try { await Promise.all(jobs); toast('ok', '已刷新', '当前页数据已重新读取'); }
@@ -6039,6 +6098,266 @@ function wireDoctorBadge(summary) {
 
 <script>
 /* ==========================================================================
+   AI 助手 —— 技能问答接线
+   ========================================================================== */
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const esc = (v) => String(v == null ? '' : v)
+    .replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const store = {
+    get(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
+  };
+  let wired = false;
+  let plans = [];
+  const POLICIES = [
+    ['assistant_allow_instance_ops', '实例操作', '创建/启停/重启/绑定/限额'],
+    ['assistant_allow_instance_delete', '删除实例', '删除实例记录（可含数据）'],
+    ['assistant_allow_user_ops', '用户操作', '创建/改密/踢下线/启停'],
+    ['assistant_allow_user_delete', '删除用户', '删除平台账号'],
+    ['assistant_allow_plan_ops', '套餐操作', '新增/修改模型/Key/默认'],
+    ['assistant_allow_plan_delete', '删除套餐', '删除模型套餐'],
+    ['assistant_allow_system_config', '平台配置', '路径/网关/运行时等配置'],
+  ];
+
+  function renderPolicies(cfg) {
+    const box = $('assistantPolicies');
+    if (!box) return;
+    box.innerHTML = POLICIES.map(([key, label, hint]) => `<label class="row" style="gap:6px;align-items:center;cursor:pointer" title="${esc(hint)}">
+      <input type="checkbox" data-assistant-policy="${esc(key)}" ${cfg && cfg[key] ? 'checked' : ''}>
+      <span class="strong" style="font-size:12px">${esc(label)}</span>
+      <span class="faint" style="font-size:11px">${esc(hint)}</span>
+    </label>`).join('');
+  }
+
+  function fillModels(planId, preferred) {
+    const sel = $('assistantModel');
+    if (!sel) return;
+    const plan = plans.find(p => p.id === planId) || null;
+    const models = (plan && plan.models) || [];
+    const want = (preferred !== undefined && preferred !== null)
+      ? preferred : store.get('dshmu-assistant-model');
+    let value = '';
+    if (models.includes(want)) value = want;
+    else if (plan && models.includes(plan.default_model)) value = plan.default_model;
+    else value = models[0] || '';
+    sel.innerHTML = models.length
+      ? models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('')
+      : '<option value="">—</option>';
+    sel.value = value;
+  }
+
+  function updateStatus() {
+    const status = $('assistantStatus');
+    if (!status) return;
+    const planId = ($('assistantPlan') || {}).value || '';
+    const model = ($('assistantModel') || {}).value || '';
+    const plan = plans.find(p => p.id === planId) || null;
+    if (!plans.length) {
+      status.textContent = '没有可用模型套餐：请先到「模型套餐」创建并配置 Key';
+    } else if (!plan) {
+      status.textContent = '请选择模型套餐';
+    } else if (!plan.ready) {
+      status.textContent = `套餐 ${plan.name} 不可用：${plan.error || '缺少模型或 Key'}`;
+    } else {
+      status.textContent = `模型：${plan.name} / ${model || '—'} · ${plan.keyless ? '免 Key' : 'Key 已配置'}`;
+    }
+  }
+
+  async function refresh() {
+    const status = $('assistantStatus');
+    try {
+      const [sr, ir, cr] = await Promise.all([
+        fetch('api/assistant/status', { credentials: 'same-origin' }),
+        fetch('api/instances', { credentials: 'same-origin' }),
+        fetch('api/config', { credentials: 'same-origin' }),
+      ]);
+      const st = await sr.json().catch(() => ({}));
+      if (!sr.ok) throw new Error(st.detail || st.error || sr.statusText);
+      const cfgResp = await cr.json().catch(() => ({}));
+      renderPolicies(cfgResp.config || {});
+      plans = Array.isArray(st.plans) ? st.plans : [];
+      const planSel = $('assistantPlan');
+      if (planSel) {
+        const saved = store.get('dshmu-assistant-plan');
+        const preferred = plans.some(p => p.id === saved) ? saved
+          : (st.default_plan && plans.some(p => p.id === st.default_plan) ? st.default_plan
+            : ((plans.find(p => p.ready) || plans[0] || {}).id || ''));
+        planSel.innerHTML = plans.length
+          ? plans.map(p => `<option value="${esc(p.id)}">${esc(p.name)}${p.provider ? ' · ' + esc(p.provider) : ''}${p.ready ? '' : '（未就绪）'}</option>`).join('')
+          : '<option value="">没有可用模型套餐</option>';
+        planSel.value = preferred;
+        fillModels(preferred);
+      } else {
+        fillModels('');
+      }
+      updateStatus();
+      const ir2 = await ir.json().catch(() => ({}));
+      const sel = $('assistantInst');
+      if (sel) {
+        const cur = sel.value;
+        const rows = ir2.instances || [];
+        sel.innerHTML = '<option value="">全部实例</option>' + rows.map(r =>
+          `<option value="${esc(r.name)}">${esc(r.name)}${r.user ? ' · ' + esc(r.user) : ''}</option>`).join('');
+        if (cur && rows.some(r => r.name === cur)) sel.value = cur;
+      }
+    } catch (e) {
+      if (status) status.textContent = '读取模型套餐失败：' + e.message;
+    }
+  }
+
+  function renderEvidence(rows) {
+    const body = $('assistantEvidence');
+    if (!body) return;
+    rows = rows || [];
+    const panel = $('assistantEvidencePanel');
+    const count = $('assistantEvidenceCount');
+    if (panel) panel.hidden = !rows.length;
+    if (count) count.textContent = rows.length ? `(${rows.length})` : '';
+    if (panel) panel.open = false;
+    body.innerHTML = rows.length ? rows.map(e => `<tr>
+      <td class="mono nowrap">${esc(e.id)}</td>
+      <td><span class="badge outline sm">${esc(e.kind || '')}</span></td>
+      <td class="faint" style="white-space:normal"><div class="strong">${esc(e.label || '')}</div>
+        <div style="white-space:pre-wrap;font-size:11px;line-height:16px">${esc(String(e.text || '').slice(0, 260))}</div></td>
+      <td><a href="${esc(e.url || '#')}" class="textbtn">打开</a></td>
+    </tr>`).join('') : '<tr><td colspan="4" class="muted">没有证据</td></tr>';
+  }
+
+  function renderActions(actions) {
+    const box = $('assistantActions');
+    const body = $('assistantActionBody');
+    if (!box || !body) return;
+    actions = actions || [];
+    box.hidden = !actions.length;
+    body.innerHTML = actions.length ? actions.map(a => {
+      const result = a.result === undefined || a.result === null ? '' : JSON.stringify(a.result);
+      const label = `${a.ok ? '✓' : '✗'} ${esc(a.skill)}${a.error ? ' — ' + esc(a.error) : ''}`;
+      if (!result) return `<div style="margin:4px 0">${label}</div>`;
+      return `<details style="margin:4px 0"><summary style="cursor:pointer">${label}</summary>` +
+        `<pre style="white-space:pre-wrap;font-size:11px;line-height:16px;margin:4px 0 8px 18px">${esc(result.slice(0, 4000))}</pre></details>`;
+    }).join('') : '';
+  }
+
+  async function ask() {
+    const q = ($('assistantQuestion') || {}).value || '';
+    const question = q.trim();
+    if (!question) { $('assistantQuestion').focus(); return; }
+    const btn = $('assistantAsk');
+    const panel = $('assistantResultPanel');
+    const answer = $('assistantAnswer');
+    const meta = $('assistantMeta');
+    const inst = ($('assistantInst') || {}).value || '';
+    const plan = ($('assistantPlan') || {}).value || '';
+    const model = ($('assistantModel') || {}).value || '';
+    if (!plan || !model) {
+      if (panel) panel.hidden = false;
+      if (answer) answer.textContent = '请先在「模型套餐」创建并选择一个可用套餐和模型。';
+      if (meta) meta.textContent = '';
+      renderEvidence([]);
+      return;
+    }
+    if (btn) { btn.disabled = true; btn.textContent = '思考中…'; }
+    if (panel) panel.hidden = false;
+    if (answer) answer.textContent = '正在读取证据并询问模型…';
+    if (meta) meta.textContent = '';
+    renderActions([]);
+    renderEvidence([]);
+    try {
+      const res = await fetch('api/assistant/ask', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question, instance: inst, plan, model }),
+      });
+      const raw = await res.text();
+      let d = {};
+      try { d = raw ? JSON.parse(raw) : {}; } catch (e) { throw new Error('接口返回不是 JSON'); }
+      if (!res.ok) throw new Error(d.detail || d.error || res.statusText);
+      if (d.ok) {
+        if (answer) answer.textContent = d.answer || '（没有回答）';
+        if (meta) meta.textContent = `${d.plan_name || d.plan || ''} / ${d.model || ''} · ${d.elapsed_ms || 0}ms · ${d.evidence_count || 0} 条证据${d.truncated ? ' · 已达轮次上限后自动收尾' : ''}`;
+      } else {
+        if (answer) answer.textContent = '无法回答：' + (d.error || '未知错误');
+        if (meta) meta.textContent = [d.plan_name || d.plan, d.model].filter(Boolean).join(' / ');
+      }
+      renderActions(d.actions || []);
+      renderEvidence(d.evidence || []);
+    } catch (e) {
+      if (answer) answer.textContent = '请求失败：' + e.message;
+      if (meta) meta.textContent = '';
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '询问助手'; }
+    }
+  }
+
+  function wire() {
+    if (!wired) {
+      wired = true;
+      const btn = $('assistantAsk');
+      if (btn) btn.addEventListener('click', ask);
+      const q = $('assistantQuestion');
+      if (q) q.addEventListener('keydown', (ev) => {
+        if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') { ev.preventDefault(); ask(); }
+      });
+      const planSel = $('assistantPlan');
+      if (planSel) planSel.addEventListener('change', () => {
+        store.set('dshmu-assistant-plan', planSel.value);
+        fillModels(planSel.value);
+        updateStatus();
+      });
+      const modelSel = $('assistantModel');
+      if (modelSel) modelSel.addEventListener('change', () => {
+        store.set('dshmu-assistant-model', modelSel.value);
+        updateStatus();
+      });
+      document.querySelectorAll('[data-assistant-quick]').forEach(b => b.addEventListener('click', () => {
+        const qel = $('assistantQuestion');
+        if (qel) { qel.value = b.getAttribute('data-assistant-quick') || ''; qel.focus(); }
+      }));
+      const policies = $('assistantPolicies');
+      if (policies) policies.addEventListener('change', async (ev) => {
+        const input = ev.target.closest('input[data-assistant-policy]');
+        if (!input) return;
+        const key = input.getAttribute('data-assistant-policy');
+        const value = !!input.checked;
+        input.disabled = true;
+        try {
+          const res = await fetch('api/config', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ key, value }),
+          });
+          const d = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(d.detail || d.error || res.statusText);
+          if (window.toast) window.toast('ok', '技能开关已更新', key + ' = ' + value);
+        } catch (e) {
+          input.checked = !value;
+          if (window.toast) window.toast('err', '技能开关保存失败', e.message);
+        } finally {
+          input.disabled = false;
+        }
+      });
+    }
+    return refresh();
+  }
+
+  window.wireAssistant = wire;
+  // 直接打开 #assistant，或从其他视图切过来时，页面本身也要挂接线。
+  window.addEventListener('hashchange', () => {
+    if (String(location.hash || '').indexOf('assistant') >= 0) wire();
+  });
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => {
+      if (String(location.hash || '').indexOf('assistant') >= 0) wire();
+    });
+  } else if (String(location.hash || '').indexOf('assistant') >= 0) {
+    wire();
+  }
+})();
+</script>
+
+<script>
+/* ==========================================================================
    审计页 —— 独立接线脚本
    ========================================================================== */
 (function () {
@@ -6366,6 +6685,10 @@ function wireDoctorBadge(summary) {
         ['外部认证（ForwardAuth）', ['forward_auth_url', 'forward_auth_login_url',
                                     'forward_auth_logout_url', 'forward_auth_user_header',
                                     'forward_auth_timeout_ms']],
+        ['AI 助手技能开关', ['assistant_allow_instance_ops', 'assistant_allow_instance_delete',
+                              'assistant_allow_user_ops', 'assistant_allow_user_delete',
+                              'assistant_allow_plan_ops', 'assistant_allow_plan_delete',
+                              'assistant_allow_system_config']],
         ['系统、镜像与运行时', ['alpine_mirror', 'alpine_version', 'alpine_image_index',
                                 'alpine_image_base', 'dsh_version', 'dsh_extra_args',
                                 'npm_registry', 'runtime_channel_base', 'dsh_runtime_dir',
