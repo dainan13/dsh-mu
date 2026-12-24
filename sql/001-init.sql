@@ -181,6 +181,7 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_kind_ts ON events(kind, ts);
 CREATE INDEX IF NOT EXISTS events_user_ts ON events(user, ts);
+CREATE INDEX IF NOT EXISTS events_target_ts ON events(target, ts);
 
 -- ── 日汇总（便宜查询；由 dsh-mud 定期 upsert，不靠物化视图）
 CREATE TABLE IF NOT EXISTS usage_daily (

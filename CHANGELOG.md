@@ -3,6 +3,26 @@
      不要写机器名/IP/客户信息/验证数字/日志路径。
      判断方法：这句话换成任何一台机器还成立吗？不成立就不写在这里。 -->
 
+## 1.9.380（F1 异常资源观察 + doctor 性能）
+
+- F1：watchdog 新增资源观察线程（默认 20 秒采样；`DSHMU_OBSERVE_INTERVAL` 可调）：
+  - 从 cgroup v2 读取 pids / memory / cpu.stat / memory.events，从实例 cgroup 的进程树读取
+    `/proc` 快照；
+  - 识别递归同名进程链（深度 ≥50）、进程数接近 pids.max（连续 2 次 ≥90%）、内存接近
+    memory.max（连续 2 次 ≥90%）、CPU 持续打满（连续 3 次 ≥90% 配额）、单进程 RSS
+    快速增长（≥128MB 且 ≥50%，连续 2 次）；
+  - 观察事实以 `events.kind = resource.observation` 写入事件流，detail 为 JSON
+    （pattern / summary / evidence / impact）；不产生 severity、不告警、不自动处置；
+  - 同一实例同一形态 5 分钟去重；每实例保留最近 200 条观察；事件页可按「资源观察」筛选；
+  - 管理台事件页展示观察摘要；证据保留 cgroup 数值、进程链/进程快照和在线/会话影响面。
+  - 未包含：自动处置、组基线学习、AI 置信度判断（留给后续 F v1 助手）。
+- doctor 性能：
+  - `/api/doctor-summary` 和 `/api/doctor` 默认读取缓存，缓存过期后在后台刷新
+    （stale-while-revalidate），首次无缓存时才同步计算；
+  - `/api/doctor?refresh=1` / 「重新自检」强制全量刷新；
+  - alpine mirror / npm registry 两个外网探测并行执行，单次超时 4 秒，避免串行 16 秒卡顿。
+- 文档：新增 `docs/39-异常资源观察.md`，更新 `docs/26` 的 F1 状态。
+
 ## 1.9.379（阶段 3.5：ForwardAuth 外部认证）
 
 - 网关支持可选的 **ForwardAuth** 外部认证（配置 `forward_auth_url` 后启用）：

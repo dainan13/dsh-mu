@@ -242,7 +242,7 @@ def _warm_doctor_cache(interval: float = 60.0) -> None:
     """后台定时跑一次体检，让 /api/doctor-summary 和首页那条缓存常年是热的 ✓（失败忽略 ✓）"""
     while True:
         try:
-            doctor_cached(mu.load_state(), ttl=0.0)   # ttl=0 → 强制重算
+            doctor_cached(mu.load_state(), force=True)
         except Exception:  # noqa: BLE001 - 预热失败不影响服务
             pass
         time.sleep(interval)
@@ -581,21 +581,52 @@ def instances_view(st: dict) -> list[dict]:
 
 
 # doctor 是全量体检（70+ 项，含外网与 systemd/openresty 探测，实测 8+ 秒 ✗）。
-# overview 每次请求都同步跑一遍 → 整个首页要 9 秒 ✗。这里加一个短 TTL 缓存：
-# 自检页仍然强制新鲜（它自己调 mu.doctor_checks ✓），首页只取最近一次的结果 ✓
-_DOCTOR_CACHE = {"at": 0.0, "rows": None}
+# overview 每次请求都同步跑一遍 → 整个首页要 9 秒 ✗。这里加缓存，并采用
+# stale-while-revalidate：已有结果立即返回，过期后在后台刷新；只有首次没有缓存
+# 或用户显式点「重新自检」时才同步计算。这样接口永远不会卡在外部网络探测上。
+_DOCTOR_CACHE = {"at": 0.0, "rows": None, "refreshing": False}
+_DOCTOR_CACHE_LOCK = threading.Lock()
 DOCTOR_CACHE_TTL = 30.0
 
 
-def doctor_cached(st: dict, ttl: float = DOCTOR_CACHE_TTL) -> list:
-    now = time.time()
-    rows = _DOCTOR_CACHE.get("rows")
-    if rows is not None and now - float(_DOCTOR_CACHE.get("at") or 0) < ttl:
-        return rows
+def _doctor_refresh(st: dict) -> list:
     rows = mu.doctor_checks(st)
-    _DOCTOR_CACHE["rows"] = rows
-    _DOCTOR_CACHE["at"] = now
+    with _DOCTOR_CACHE_LOCK:
+        _DOCTOR_CACHE["rows"] = rows
+        _DOCTOR_CACHE["at"] = time.time()
     return rows
+
+
+def _doctor_refresh_async() -> None:
+    with _DOCTOR_CACHE_LOCK:
+        if _DOCTOR_CACHE.get("refreshing"):
+            return
+        _DOCTOR_CACHE["refreshing"] = True
+
+    def work() -> None:
+        try:
+            _doctor_refresh(mu.load_state())
+        except Exception:  # noqa: BLE001 - a refresh failure must not kill the cache
+            pass
+        finally:
+            with _DOCTOR_CACHE_LOCK:
+                _DOCTOR_CACHE["refreshing"] = False
+
+    threading.Thread(target=work, daemon=True, name="doctor-refresh").start()
+
+
+def doctor_cached(st: dict, ttl: float = DOCTOR_CACHE_TTL, force: bool = False) -> list:
+    now = time.time()
+    with _DOCTOR_CACHE_LOCK:
+        rows = _DOCTOR_CACHE.get("rows")
+        at = float(_DOCTOR_CACHE.get("at") or 0)
+    # Stale-while-revalidate: never make a status request wait for an external
+    # network probe just because the cached result is a few seconds old.
+    if rows is not None and not force:
+        if ttl > 0 and now - at >= ttl:
+            _doctor_refresh_async()
+        return rows
+    return _doctor_refresh(st)
 
 
 def overview(st: dict, cfg: dict, query: dict | None = None) -> dict:
@@ -2767,11 +2798,14 @@ class Handler(BaseHTTPRequestHandler):
                          "token_required": os.path.exists(TOKEN_PATH)}
         if name == "doctor":
             st = mu.load_state()
-            checks = mu.doctor_checks(st)
+            refresh = str((query.get("refresh") or ["0"])[0]).lower() in ("1", "true", "yes")
+            checks = doctor_cached(st, force=refresh)
             summary: dict[str, int] = {}
             for check in checks:
                 summary[check["status"]] = summary.get(check["status"], 0) + 1
-            return 200, {"checks": checks, "summary": summary}
+            return 200, {"checks": checks, "summary": summary,
+                         "cached_at": int(_DOCTOR_CACHE.get("at") or 0),
+                         "refreshed": bool(refresh)}
         st = mu.load_state()
         cfg = st["config"]
         if name == "me":

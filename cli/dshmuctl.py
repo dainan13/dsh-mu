@@ -15024,6 +15024,409 @@ def cmd_memory(args):
     return 0
 
 
+# ---------------------------------------------------------------- F1 resource observations
+#
+# F1 is deliberately observation-only: the watchdog samples cgroup counters and
+# the instance cgroup's process tree, and records facts as events. It never raises
+# an alert and never takes an action. The admin AI assistant can later explain
+# these facts with evidence; quotas remain the deterministic enforcement layer.
+OBSERVATION_KIND = "resource.observation"
+OBSERVATION_INTERVAL_S = 20.0
+OBSERVATION_DEDUPE_S = 300
+OBSERVATION_CHAIN_DEPTH = 50
+OBSERVATION_PIDS_RATIO = 0.90
+OBSERVATION_MEMORY_RATIO = 0.90
+OBSERVATION_CPU_RATIO = 0.90
+OBSERVATION_CPU_STREAK = 3
+OBSERVATION_GROWTH_BYTES = 128 * 1024 * 1024
+OBSERVATION_GROWTH_RATIO = 0.50
+_OBSERVATION_STATE: dict[str, dict] = {}
+
+
+def _obs_processes(base: str) -> dict[int, dict]:
+    """Read only PIDs in this instance's cgroup, not the whole host."""
+    raw = read_text(f"{base}/cgroup.procs") or ""
+    pids = [int(token) for token in raw.split() if token.isdigit()]
+    try:
+        page = int(os.sysconf("SC_PAGE_SIZE"))
+    except (ValueError, OSError):
+        page = 4096
+    procs: dict[int, dict] = {}
+    for pid in pids:
+        stat = read_text(f"/proc/{pid}/stat")
+        if not stat:
+            continue
+        left = stat.find("(")
+        right = stat.rfind(")")
+        if left < 0 or right < left:
+            continue
+        comm = stat[left + 1:right][:80]
+        tail = stat[right + 2:].split()
+        if len(tail) < 2:
+            continue
+        try:
+            ppid = int(tail[1])
+        except ValueError:
+            continue
+        rss = 0
+        statm = read_text(f"/proc/{pid}/statm")
+        if statm:
+            fields = statm.split()
+            if len(fields) >= 2:
+                try:
+                    rss = int(fields[1]) * page
+                except ValueError:
+                    rss = 0
+        procs[pid] = {"pid": pid, "ppid": ppid, "comm": comm, "rss": rss}
+    return procs
+
+
+def _obs_process_chain(procs: dict[int, dict]) -> list[dict]:
+    """Longest same-comm parent chain; leaf first, ancestor last."""
+    best: list[dict] = []
+    for pid in procs:
+        name = procs[pid].get("comm") or ""
+        chain: list[dict] = []
+        seen: set[int] = set()
+        current = pid
+        while current in procs and current not in seen:
+            seen.add(current)
+            row = procs[current]
+            if (row.get("comm") or "") != name:
+                break
+            chain.append(row)
+            parent = int(row.get("ppid") or 0)
+            if parent <= 1:
+                break
+            current = parent
+        if len(chain) > len(best):
+            best = chain
+    return best
+
+
+def _obs_sample_instance(name: str) -> dict | None:
+    base = f"/sys/fs/cgroup/dsh-mu/{name}"
+    if not os.path.isdir(base):
+        return None
+    raw_pids = (read_text(f"{base}/pids.current") or "").strip()
+    try:
+        pids = int(raw_pids)
+    except ValueError:
+        pids = None
+    pids_max_raw = (read_text(f"{base}/pids.max") or "").strip()
+    try:
+        pids_max = int(pids_max_raw)
+    except ValueError:
+        pids_max = None
+    mem_current_raw = (read_text(f"{base}/memory.current") or "").strip()
+    mem_max_raw = (read_text(f"{base}/memory.max") or "").strip()
+    mem_high_raw = (read_text(f"{base}/memory.high") or "").strip()
+    try:
+        mem_current = int(mem_current_raw)
+    except ValueError:
+        mem_current = None
+    try:
+        mem_max = int(mem_max_raw)
+    except ValueError:
+        mem_max = None
+    try:
+        mem_high = int(mem_high_raw)
+    except ValueError:
+        mem_high = None
+    mem_events = {}
+    for line in (read_text(f"{base}/memory.events") or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            with contextlib.suppress(ValueError):
+                mem_events[parts[0]] = int(parts[1])
+    cpu_stat = read_text(f"{base}/cpu.stat") or ""
+    cpu = {}
+    for line in cpu_stat.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            with contextlib.suppress(ValueError):
+                cpu[parts[0]] = int(parts[1])
+    quota = 1.0
+    cpu_max_raw = (read_text(f"{base}/cpu.max") or "").strip().split()
+    if len(cpu_max_raw) >= 2:
+        try:
+            period = int(cpu_max_raw[1])
+            if cpu_max_raw[0] != "max" and period > 0:
+                quota = int(cpu_max_raw[0]) / period
+        except ValueError:
+            quota = 1.0
+    procs = _obs_processes(base)
+    return {
+        "at": time.time(),
+        "pids": pids,
+        "pids_max": pids_max,
+        "pids_ratio": (pids / pids_max) if pids is not None and pids_max else None,
+        "mem_current": mem_current,
+        "mem_max": mem_max,
+        "mem_high": mem_high,
+        "mem_ratio": (mem_current / mem_max) if mem_current is not None and mem_max else None,
+        "mem_events": mem_events,
+        "cpu_usage_usec": cpu.get("usage_usec"),
+        "cpu_throttled_usec": cpu.get("throttled_usec", 0),
+        "cpu_nr_throttled": cpu.get("nr_throttled", 0),
+        "cpu_quota": quota,
+        "procs": procs,
+        "chain": _obs_process_chain(procs),
+        "cgroup": base,
+    }
+
+
+def _obs_last_emitted(name: str, pattern: str) -> int:
+    try:
+        db = state_db_connect()
+        rows = db.execute(
+            "SELECT ts, detail FROM events WHERE kind=? AND target=? "
+            "ORDER BY ts DESC, id DESC LIMIT 20", (OBSERVATION_KIND, name)).fetchall()
+        db.close()
+    except Exception:  # noqa: BLE001
+        return 0
+    for row in rows:
+        try:
+            detail = json.loads(row["detail"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if detail.get("pattern") == pattern:
+            return int(row["ts"] or 0)
+    return 0
+
+
+def _obs_emit(name: str, pattern: str, summary: str, evidence: dict,
+              state: dict, now: float) -> dict | None:
+    state.setdefault("last_emit", {})
+    last = float(state["last_emit"].get(pattern) or 0)
+    if now - last < OBSERVATION_DEDUPE_S:
+        return None
+    db_last = _obs_last_emitted(name, pattern)
+    if db_last and now - db_last < OBSERVATION_DEDUPE_S:
+        state["last_emit"][pattern] = db_last
+        return None
+    impact = {}
+    try:
+        act = instance_activity(name)
+        impact = {
+            "activity": act.get("state"),
+            "online": act.get("state") in ("active", "recent"),
+            "session_open": bool(act.get("session_open")),
+            "turns_running": int(act.get("turns_running") or 0),
+            "age_s": act.get("age_s"),
+        }
+    except Exception:  # noqa: BLE001 - evidence must not break sampling
+        pass
+    detail = {
+        "pattern": pattern,
+        "summary": summary,
+        "evidence": evidence,
+        "impact": impact,
+    }
+    try:
+        db = state_db_connect()
+        db.execute(
+            "INSERT INTO events (ts, user, kind, target, detail) VALUES (?,?,?,?,?)",
+            (int(now), "", OBSERVATION_KIND, name,
+             json.dumps(detail, ensure_ascii=False)[:65536]),
+        )
+        # Observation history is a rolling per-instance window; it is not a log archive.
+        db.execute(
+            "DELETE FROM events WHERE kind=? AND target=? AND id NOT IN "
+            "(SELECT id FROM events WHERE kind=? AND target=? "
+            " ORDER BY ts DESC, id DESC LIMIT 200)",
+            (OBSERVATION_KIND, name, OBSERVATION_KIND, name),
+        )
+        db.commit()
+        db.close()
+    except Exception:  # noqa: BLE001
+        return None
+    state["last_emit"][pattern] = now
+    return {"instance": name, "pattern": pattern, "at": int(now), "summary": summary,
+            "evidence": evidence, "impact": impact}
+
+
+def observe_resources(st: dict | None = None) -> list[dict]:
+    """Take one F1 sample and append observation events; return newly recorded ones.
+
+    State between samples is in-process. A watchdog restart only costs one extra
+    confirm cycle; dedupe also checks the last event in SQLite so a restart does not
+    duplicate a still-active observation.
+    """
+    st = st or load_state()
+    now = time.time()
+    created: list[dict] = []
+    for name in sorted((st.get("instances") or {}).keys()):
+        sample = _obs_sample_instance(name)
+        if not sample:
+            _OBSERVATION_STATE.pop(name, None)
+            continue
+        state = _OBSERVATION_STATE.setdefault(name, {
+            "prev": None, "prev_procs": {}, "pids_streak": 0, "mem_streak": 0,
+            "cpu_streak": 0, "growth_streak": 0, "last_emit": {},
+            "pids_history": [], "cpu_history": [],
+        })
+        prev = state.get("prev")
+        # 1) recursive same-name process chain (strong structural signal)
+        chain = sample.get("chain") or []
+        if len(chain) >= OBSERVATION_CHAIN_DEPTH:
+            leaf = chain[0]
+            root = chain[-1]
+            evidence = {
+                "depth": len(chain),
+                "comm": leaf.get("comm") or "",
+                "leaf_pid": leaf.get("pid"),
+                "root_pid": root.get("pid"),
+                "cgroup": sample.get("cgroup"),
+                "chain": [{"pid": r.get("pid"), "ppid": r.get("ppid"),
+                           "comm": r.get("comm")} for r in chain[:120]],
+                "truncated": len(chain) > 120,
+            }
+            hit = _obs_emit(
+                name, "recursive_process_chain",
+                f"同进程链深度 {len(chain)}：{leaf.get('comm') or '?'} "
+                f"(pid {leaf.get('pid')} → {root.get('pid')})",
+                evidence, state, now)
+            if hit:
+                created.append(hit)
+
+        # 2) process count approaching pids.max (two consecutive samples)
+        ratio = sample.get("pids_ratio") or 0.0
+        if sample.get("pids") is not None:
+            state["pids_history"].append({
+                "at": int(sample["at"]), "current": sample["pids"],
+                "max": sample.get("pids_max"), "ratio": round(ratio, 3),
+            })
+            state["pids_history"] = state["pids_history"][-8:]
+        if ratio >= OBSERVATION_PIDS_RATIO:
+            state["pids_streak"] = int(state.get("pids_streak") or 0) + 1
+            if state["pids_streak"] >= 2:
+                evidence = {
+                    "current": sample.get("pids"), "max": sample.get("pids_max"),
+                    "ratio": round(ratio, 3),
+                    "streak": state["pids_streak"], "history": state["pids_history"],
+                    "cgroup": sample.get("cgroup"),
+                }
+                hit = _obs_emit(
+                    name, "process_count_runaway",
+                    f"进程数接近上限：{sample.get('pids')}/{sample.get('pids_max')} "
+                    f"({ratio * 100:.0f}%)",
+                    evidence, state, now)
+                if hit:
+                    created.append(hit)
+        else:
+            state["pids_streak"] = 0
+
+        # 3) memory approaching memory.max (two consecutive samples)
+        mem_ratio = sample.get("mem_ratio") or 0.0
+        if mem_ratio >= OBSERVATION_MEMORY_RATIO:
+            state["mem_streak"] = int(state.get("mem_streak") or 0) + 1
+            if state["mem_streak"] >= 2:
+                evidence = {
+                    "current_bytes": sample.get("mem_current"),
+                    "max_bytes": sample.get("mem_max"),
+                    "high_bytes": sample.get("mem_high"),
+                    "ratio": round(mem_ratio, 3),
+                    "streak": state["mem_streak"],
+                    "memory_events": sample.get("mem_events") or {},
+                    "cgroup": sample.get("cgroup"),
+                }
+                hit = _obs_emit(
+                    name, "memory_pressure",
+                    f"内存接近上限：{int((sample.get('mem_current') or 0) / 1048576)} / "
+                    f"{int((sample.get('mem_max') or 0) / 1048576)} MB ({mem_ratio * 100:.0f}%)",
+                    evidence, state, now)
+                if hit:
+                    created.append(hit)
+        else:
+            state["mem_streak"] = 0
+
+        # 4) CPU saturation relative to quota (three consecutive samples)
+        cpu_util = None
+        if (prev and prev.get("cpu_usage_usec") is not None
+                and sample.get("cpu_usage_usec") is not None
+                and sample["at"] > prev["at"] and sample["cpu_usage_usec"] >= prev["cpu_usage_usec"]):
+            dt = sample["at"] - prev["at"]
+            delta = sample["cpu_usage_usec"] - prev["cpu_usage_usec"]
+            quota = max(float(sample.get("cpu_quota") or 1.0), 0.01)
+            cpu_util = round((delta / 1e6) / dt / quota * 100.0, 1)
+            state["cpu_history"].append({"at": int(sample["at"]), "util_pct": cpu_util})
+            state["cpu_history"] = state["cpu_history"][-8:]
+        if cpu_util is not None and cpu_util >= OBSERVATION_CPU_RATIO:
+            state["cpu_streak"] = int(state.get("cpu_streak") or 0) + 1
+            if state["cpu_streak"] >= OBSERVATION_CPU_STREAK:
+                throttled_delta = 0
+                if prev and prev.get("cpu_throttled_usec") is not None:
+                    throttled_delta = max(0, int(sample.get("cpu_throttled_usec") or 0)
+                                          - int(prev.get("cpu_throttled_usec") or 0))
+                evidence = {
+                    "cpu_pct_of_quota": cpu_util,
+                    "cpu_quota": sample.get("cpu_quota"),
+                    "streak": state["cpu_streak"],
+                    "throttled_usec_delta": throttled_delta,
+                    "nr_throttled": sample.get("cpu_nr_throttled"),
+                    "history": state["cpu_history"],
+                    "cgroup": sample.get("cgroup"),
+                }
+                hit = _obs_emit(
+                    name, "cpu_saturation",
+                    f"CPU 持续打满：{cpu_util:.0f}%（{state['cpu_streak']} 次采样）",
+                    evidence, state, now)
+                if hit:
+                    created.append(hit)
+        else:
+            state["cpu_streak"] = 0
+
+        # 5) one process growing quickly (RSS growth over the last sample)
+        prev_procs = state.get("prev_procs") or {}
+        best = None
+        for pid, proc in (sample.get("procs") or {}).items():
+            old = prev_procs.get(pid)
+            if not old:
+                continue
+            growth = int(proc.get("rss") or 0) - int(old.get("rss") or 0)
+            if growth < OBSERVATION_GROWTH_BYTES:
+                continue
+            old_rss = int(old.get("rss") or 0)
+            if old_rss > 0 and growth / old_rss < OBSERVATION_GROWTH_RATIO:
+                continue
+            if best is None or growth > best["growth_bytes"]:
+                best = {"pid": pid, "comm": proc.get("comm") or "",
+                        "rss_bytes": int(proc.get("rss") or 0),
+                        "previous_rss_bytes": old_rss, "growth_bytes": growth}
+        if best:
+            state["growth_streak"] = int(state.get("growth_streak") or 0) + 1
+            if state["growth_streak"] >= 2:
+                best.update({"streak": state["growth_streak"],
+                             "cgroup": sample.get("cgroup")})
+                hit = _obs_emit(
+                    name, "process_growth",
+                    f"单进程内存增长：{best['comm']} pid {best['pid']} +"
+                    f"{best['growth_bytes'] // 1048576} MB",
+                    best, state, now)
+                if hit:
+                    created.append(hit)
+        else:
+            state["growth_streak"] = 0
+
+        state["prev"] = sample
+        state["prev_procs"] = sample.get("procs") or {}
+    return created
+
+
+def observation_loop(interval: float | None = None) -> None:
+    if interval is None:
+        with contextlib.suppress(ValueError, TypeError):
+            interval = float(os.environ.get("DSHMU_OBSERVE_INTERVAL") or OBSERVATION_INTERVAL_S)
+    interval = float(interval or OBSERVATION_INTERVAL_S)
+    if interval <= 0:
+        return
+    while True:
+        with contextlib.suppress(Exception):
+            observe_resources()
+        time.sleep(max(1.0, interval))
+
+
 def cmd_watchdog(args):
     with contextlib.suppress(Exception):
         reap_duplicate_supervisors("dsh-mu-watchdog")
@@ -15040,6 +15443,8 @@ def cmd_watchdog(args):
         print(json.dumps(res, ensure_ascii=False))
         return 0
     info(f"watchdog: event-driven (cgroup.events poll, max {interval}s per wait)")
+    # F1 sampling runs alongside the lifecycle watchdog; it only records facts.
+    threading.Thread(target=observation_loop, daemon=True, name="resource-observer").start()
     while True:
         with contextlib.suppress(Exception):
             memory_reclaim_if_needed(load_state())
@@ -22414,14 +22819,20 @@ def doctor_checks(st: dict) -> list[dict]:
     # ----------------------------------------------------------- reachability
     mirror = str(cfg["alpine_mirror"]).rstrip("/")
     ver = resolve_alpine_version(cfg) if cfg.get("alpine_version") else resolved
-    ok, out = _http_ok(f"{mirror}/{ver}/main/x86_64/APKINDEX.tar.gz",
-                       headers={"Range": "bytes=0-0"})
-    add("alpine mirror", DOCTOR_PASS if ok else DOCTOR_WARN, f"{mirror}/{ver} -> {out}",
-        "" if ok else "set ALPINE_MIRROR to a reachable mirror")
     registry = cfg.get("npm_registry") or "https://registry.npmjs.org"
-    ok, out = _http_ok(f"{registry.rstrip('/')}/-/ping")
-    add("npm registry", DOCTOR_PASS if ok else DOCTOR_WARN, f"{registry} -> {out}",
-        "" if ok else "set NPM_REGISTRY (e.g. https://registry.npmmirror.com) before installing dsh")
+    # Two independent external probes; run them together and use a short timeout.
+    # The old serial 8s+8s worst case made /api/doctor feel hung on a blocked network.
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_mirror = pool.submit(_http_ok, f"{mirror}/{ver}/main/x86_64/APKINDEX.tar.gz",
+                               timeout=4.0, headers={"Range": "bytes=0-0"})
+        f_registry = pool.submit(_http_ok, f"{registry.rstrip('/')}/-/ping", timeout=4.0)
+        ok_m, out_m = f_mirror.result()
+        ok_n, out_n = f_registry.result()
+    add("alpine mirror", DOCTOR_PASS if ok_m else DOCTOR_WARN, f"{mirror}/{ver} -> {out_m}",
+        "" if ok_m else "set ALPINE_MIRROR to a reachable mirror")
+    add("npm registry", DOCTOR_PASS if ok_n else DOCTOR_WARN, f"{registry} -> {out_n}",
+        "" if ok_n else "set NPM_REGISTRY (e.g. https://registry.npmmirror.com) before installing dsh")
 
     # ------------------------------------------------------------ nginx glue
     mode = str(cfg.get("gateway_mode") or "host")

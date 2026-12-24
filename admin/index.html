@@ -1518,7 +1518,7 @@ html.wiring .side-stack .flags { visibility: hidden; }
         <div class="page-head">
           <div class="titles">
             <h1 class="page-title" id="t-doctor">自检</h1>
-            <p class="page-sub">全量 1.5–4 秒（网关探测最多退避 8 秒）。有修复动作的项会给出命令，点「应用修复」按顺序执行，3–30 秒。</p>
+            <p class="page-sub">结果缓存 30 秒，过期后后台刷新；点「重新自检」强制全量检查（通常 1–4 秒，网关探测最多退避 8 秒）。有修复动作的项会给出命令，点「应用修复」按顺序执行，3–30 秒。</p>
           </div>
           <div class="page-tools">
             <button class="btn secondary" id="doctorRerun"><svg class="i i-sm"><use href="#i-pulse"/></svg>重新自检</button>
@@ -1599,6 +1599,7 @@ html.wiring .side-stack .flags { visibility: hidden; }
               <option value="instance.start">实例启动</option>
               <option value="instance.stop">实例停止</option>
               <option value="instance.failure">实例失败</option>
+              <option value="resource.observation">资源观察</option>
             </select>
             <select class="select sm" id="evInst" style="width:150px" onchange="loadEvents()">
               <option value="">全部实例</option>
@@ -4603,7 +4604,8 @@ function wireDoctorBadge(summary) {
       const sub = document.getElementById('eventSub');
       if (sub) sub.textContent = `最近 ${rows.length} 条 / 共 ${d.total || 0} 条`;
       const tone = (kind) => String(kind).includes('failure') ? 'err'
-        : String(kind).includes('stop') ? 'warn' : 'ok';
+        : String(kind).includes('stop') ? 'warn'
+          : String(kind).startsWith('resource.observation') ? 'outline' : 'ok';
       const sel = document.getElementById('evInst');
       if (sel && sel.options.length <= 1 && (window.__muInstances || []).length) {
         sel.innerHTML = '<option value="">全部实例</option>' +
@@ -4611,11 +4613,18 @@ function wireDoctorBadge(summary) {
       }
       body.innerHTML = rows.length ? rows.map(row => {
         const when = new Date((row.at || 0) * 1000).toLocaleString();
+        let detail = row.detail || '';
+        if (String(row.kind || '').startsWith('resource.observation')) {
+          try {
+            const obs = JSON.parse(detail);
+            detail = obs.summary || detail;
+          } catch (e) {}
+        }
         return `<tr>
           <td class="mono faint nowrap">${esc(when)}</td>
           <td><span class="badge ${tone(row.kind)} sm">${esc(row.kind || '')}</span></td>
           <td class="mono">${esc(row.instance || '—')}</td>
-          <td class="faint">${esc(row.detail || '')}</td>
+          <td class="faint">${esc(detail)}</td>
         </tr>`;
       }).join('') : '<tr><td colspan="4" class="muted">还没有事件（实例启动/停止/失败时会记录）</td></tr>';
     } catch (e) {
@@ -5988,10 +5997,10 @@ function wireDoctorBadge(summary) {
     if (sub) sub.textContent = `${state.checks.length} 项 · 用时 ${state.since ? (state.since / 1000).toFixed(1) : '?'} 秒`;
   }
 
-  async function load() {
+  async function load(force) {
     const t0 = Date.now();
     try {
-      const d = await api('doctor');
+      const d = await api('doctor' + (force ? '?refresh=1' : ''));
       state.checks = d.checks || [];
       state.since = Date.now() - t0;
       paint();
@@ -6014,7 +6023,7 @@ function wireDoctorBadge(summary) {
     if (ev.target.closest('#doctorRerun')) {
       const b = document.getElementById('doctorRerun');
       if (b) { b.disabled = true; b.innerHTML = '<svg class="i i-sm spin"><use href="#i-refresh"/></svg>自检中…'; }
-      load().finally(() => {
+      load(true).finally(() => {
         if (b) { b.disabled = false; b.innerHTML = '<svg class="i i-sm"><use href="#i-pulse"/></svg>重新自检'; }
         toast('ok', '自检已更新', '结果来自刚刚的一次全量检查');
       });
