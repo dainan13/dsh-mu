@@ -69,6 +69,11 @@ LIB_PY = f"{LIB}/python"
 VAR = "/var/lib/dsh-mu"
 TEMPLATE = f"{VAR}/templates/alpine"
 INSTANCES_DIR = f"{VAR}/instances"
+# New instances snapshot these resolved paths at creation; existing instances get
+# their legacy defaults backfilled. INSTANCES_DIR itself stays fixed (rootfs +
+# control-plane metadata); only the two persistent volumes are relocatable.
+DEFAULT_INSTANCE_HOME_TEMPLATE = f"{INSTANCES_DIR}/{{name}}/home"
+DEFAULT_INSTANCE_WORK_TEMPLATE = f"{INSTANCES_DIR}/{{name}}/workspace"
 LOGS = "/var/log/dsh-mu"
 RUN_DIR = "/run"
 JAIL = "/usr/local/sbin/dsh-mu-jail"
@@ -246,6 +251,12 @@ CONF_SCHEMA: list[tuple[str, str, str, object, str]] = [
      "Node 旧生代上限（MB，--max-old-space-size），0=不固定、交给 Node 按 memory.high 推导（推荐）；重启实例后生效"),
     ("INSTANCE_RUN_UID", "instance_run_uid", "uid", 0,
      "实例在 jail 内以哪个 uid 运行：0=jail root（capability 全丢，apk 可用）；auto=每实例分配专用 uid"),
+    ("INSTANCE_HOME_TEMPLATE", "instance_home_template", "str",
+     DEFAULT_INSTANCE_HOME_TEMPLATE,
+     "新实例 home 的宿主路径模板；必须包含 {name}。已生成的实例保持创建时路径"),
+    ("INSTANCE_WORK_TEMPLATE", "instance_work_template", "str",
+     DEFAULT_INSTANCE_WORK_TEMPLATE,
+     "新实例 workspace 的宿主路径模板；必须包含 {name}。已生成的实例保持创建时路径"),
     ("INSTANCE_PERMISSION_MODE", "instance_permission_mode", "str", "danger-full-access",
      "实例内 DSH agent 沙箱模式：danger-full-access|workspace-write|read-only（本 LXC 无 bwrap/Landlock，故默认全开）"),
     ("KEYLESS_PROVIDERS", "keyless_providers", "str", "kilo",
@@ -431,6 +442,42 @@ def _conf_from_legacy(legacy: dict, base: dict) -> dict:
     return cfg
 
 
+def validate_instance_path_template(key: str, value) -> str:
+    """Validate an instance volume template (must be absolute, contain {name})."""
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError(f"{key} must not be empty")
+    if "{name}" not in text:
+        raise ValueError(f"{key} must contain {{name}} (e.g. /data/dsh-mu/workspace/{{name}})")
+    remainder = text.replace("{name}", "")
+    if "{" in remainder or "}" in remainder:
+        raise ValueError(f"{key} only supports the {{name}} placeholder")
+    if not os.path.isabs(text):
+        raise ValueError(f"{key} must be an absolute path")
+    sample = os.path.normpath(text.replace("{name}", "example"))
+    if sample == "/":
+        raise ValueError(f"{key} must not point at /")
+    forbidden = ("/etc", "/usr", "/bin", "/sbin", "/lib", "/proc", "/sys", "/dev", "/run")
+    if any(sample == p or sample.startswith(p + "/") for p in forbidden):
+        raise ValueError(f"{key} must not point into a system directory: {sample}")
+    if ".." in text.replace("\\", "/").split("/"):
+        raise ValueError(f"{key} must not contain ..")
+    return text
+
+
+def resolve_instance_path_template(value, name: str) -> str:
+    if not name or name in (".", "..") or os.path.basename(name) != name:
+        raise ValueError(f"invalid instance name for path template: {name!r}")
+    text = str(value or "").strip()
+    validate_instance_path_template("instance path template", text)
+    return os.path.normpath(text.replace("{name}", name))
+
+
+def validate_config_value(key: str, value) -> None:
+    if key in ("instance_home_template", "instance_work_template"):
+        validate_instance_path_template(key, value)
+
+
 # ------------------------------------------------------- 配置项的人话说明
 # key -> (中文名, 一句话说明, 改完什么时候生效)
 CONF_HUMAN: dict[str, tuple[str, str, str]] = {
@@ -520,6 +567,12 @@ CONF_HUMAN: dict[str, tuple[str, str, str]] = {
                                       "允许助手修改平台配置（路径/网关/运行时等）",
                                       "下一次提问生效；高危"),
     "instance_run_uid": ("实例运行 UID", "0=按实例名分配；一般留 0", "仅影响新建实例"),
+    "instance_home_template": ("实例 home 宿主路径模板",
+                               "必须包含 {name}；例如 /data/dsh-mu/home/{name}；仅新建实例生效",
+                               "新建实例时生效；已生成实例保持不变"),
+    "instance_work_template": ("实例 workspace 宿主路径模板",
+                               "必须包含 {name}；例如 /data/dsh-mu/workspace/{name}；仅新建实例生效",
+                               "新建实例时生效；已生成实例保持不变"),
     "runtime_channel_base": ("运行时下载源", "拉取运行时镜像的地址前缀", "下次下载运行时生效"),
     "dsh_runtime_dir": ("运行时目录", "留空=默认 /var/lib/dsh-mu/runtimes", "下次安装/启动时生效"),
     "alpine_image_index": ("镜像索引地址", "LXC 模板索引来源", "下次安装时生效"),
@@ -913,7 +966,22 @@ def load_state() -> dict:
     st.setdefault("users", {})
     st.setdefault("instances", {})
     st.setdefault("schema", STATE_SCHEMA)
-    if "config" in raw:
+    # Backfill the creation-time volume paths for records written before the
+    # configurable layout. Never derive these from the current template: an
+    # old instance must keep its old location even when new instances move.
+    paths_changed = False
+    for _name, _inst in (st.get("instances") or {}).items():
+        if not isinstance(_inst, dict):
+            continue
+        for _field, _leaf in (("home_host", "home"), ("workspace_host", "workspace")):
+            if _inst.get(_field):
+                continue
+            legacy = f"{INSTANCES_DIR}/{_name}/{_leaf}"
+            if os.path.islink(legacy):
+                legacy = os.path.realpath(legacy)
+            _inst[_field] = legacy
+            paths_changed = True
+    if "config" in raw or paths_changed:
         save_state(st)
     else:
         # Remember what was read so the next save_state() can report the diff.
@@ -1102,7 +1170,8 @@ def _instance_fingerprint(i: dict) -> tuple:
             i.get("cpu_max") or "", i.get("mem_max") or "", i.get("pids_max") or "",
             json.dumps(i.get("provider") or {}, sort_keys=True),
             bool(((i.get("credentials") or {}).get("api_key"))
-                 or (i.get("credentials") or {}).get("key")))
+                 or (i.get("credentials") or {}).get("key")),
+            i.get("home_host") or "", i.get("workspace_host") or "")
 
 
 def _diff_entities(before: dict, after: dict, fingerprint) -> dict:
@@ -1396,8 +1465,8 @@ def render_instance_conf(st: dict, name: str):
         "# generated by dsh-muctl - do not edit",
         f"NAME={name}",
         f"ROOTFS={base}/rootfs",
-        f"INSTANCE_HOME={base}/home",
-        f"INSTANCE_WORK={base}/workspace",
+        f"INSTANCE_HOME={instance_home_of(inst, name)}",
+        f"INSTANCE_WORK={instance_workspace_of(inst, name)}",
         f"PORT={int(inst['port'])}",
         f"INST_UID={int(inst.get('uid', 0))}",
         f"INST_GID={int(inst.get('gid', inst.get('uid', 0)))}",
@@ -3066,7 +3135,8 @@ def seed_dsh_home(st: dict, inst: dict, home: str):
     elif os.path.exists(npmrc):
         os.unlink(npmrc)
     uid, gid = inst.get("uid", 0), inst.get("gid", inst.get("uid", 0))
-    for path in (home, dsh_home, f"{home}/workspace", f"{INSTANCES_DIR}/{inst['name']}/workspace"):
+    workspace = instance_workspace_of(inst, str(inst.get("name") or ""))
+    for path in (home, dsh_home, f"{home}/workspace", workspace):
         if os.path.isdir(path):
             os.chown(path, uid, gid)
     if os.path.exists(cred):
@@ -3556,8 +3626,7 @@ def ensure_owner(st: dict, name: str):
     """
     inst = st["instances"][name]
     uid = int(inst.get("uid", 0))
-    base = f"{INSTANCES_DIR}/{name}"
-    for path in (f"{base}/home", f"{base}/workspace"):
+    for path in (instance_home_of(inst, name), instance_workspace_of(inst, name)):
         if not os.path.isdir(path):
             continue
         try:
@@ -4635,6 +4704,21 @@ def write_gateway_jail_conf(cfg: dict, port: int | None = None) -> str:
     if needs_instances:
         # 平台内置 dav 与 nginx 型站点都要能读实例目录（mounts 声明了 instances）
         mount_list.append(f"{VAR}/instances:{VAR}/instances:rw")
+        # Custom home/workspace roots live outside VAR/instances. The legacy
+        # instances/<name>/{home,workspace} entries are compatibility symlinks, so
+        # the gateway must see each real path at the same absolute path to resolve
+        # them (SMB runs on the host and is unaffected).
+        seen_roots = set()
+        for _inst in (st.get("instances") or {}).values():
+            for _path in (instance_home_of(_inst, str(_inst.get("name") or "")),
+                          instance_workspace_of(_inst, str(_inst.get("name") or ""))):
+                _norm = os.path.normpath(str(_path))
+                if _norm.startswith(VAR + "/instances/"):
+                    continue
+                if _norm in seen_roots or not os.path.isdir(_norm):
+                    continue
+                seen_roots.add(_norm)
+                mount_list.append(f"{_norm}:{_norm}:rw")
     if os.path.isdir(MARKET_DIR):
         # tarballs for the local npm registry; read-only, gateway only
         mount_list.append(f"{MARKET_DIR}:{MARKET_DIR}:ro")
@@ -6686,20 +6770,34 @@ def create_instance(st: dict, name: str, user: str, cpu, mem, pids, port,
     uid = allocate_uid(st) if mode == "auto" else int(mode)
     iport = allocate_port(st, int(port) if port else None)
 
-    # A brand-new instance gets the `preinstall` set. Nothing exists yet, so this is the
-    # only place where preinstall (without push) has any effect.
-    with contextlib.suppress(Exception):
-        install_phase(st, name, {"create"})
-
     base = f"{INSTANCES_DIR}/{name}"
+    try:
+        home_host = resolve_instance_path_template(
+            st["config"].get("instance_home_template") or DEFAULT_INSTANCE_HOME_TEMPLATE, name)
+        workspace_host = resolve_instance_path_template(
+            st["config"].get("instance_work_template") or DEFAULT_INSTANCE_WORK_TEMPLATE, name)
+    except ValueError as exc:
+        die(str(exc))
+    if home_host == workspace_host:
+        die(f"home and workspace paths must differ for {name}: {home_host}")
+    if home_host.startswith(workspace_host + os.sep) or workspace_host.startswith(home_host + os.sep):
+        die(f"home and workspace paths must not overlap for {name}: {home_host} / {workspace_host}")
+    for other, oinst in (st.get("instances") or {}).items():
+        if other == name:
+            continue
+        used = {instance_home_of(oinst, other), instance_workspace_of(oinst, other)}
+        if home_host in used or workspace_host in used:
+            die(f"volume path already used by instance {other}: {home_host if home_host in used else workspace_host}")
     os.makedirs(base, exist_ok=True)
     info(f"creating instance {name}: copying template -> {base}/rootfs ...")
     rootfs = f"{base}/rootfs"
     if os.path.exists(rootfs):
         shutil.rmtree(rootfs)
     run(["cp", "-a", TEMPLATE, rootfs])
-    os.makedirs(f"{base}/home", exist_ok=True)
-    os.makedirs(f"{base}/workspace", exist_ok=True)
+    os.makedirs(home_host, exist_ok=True)
+    os.makedirs(workspace_host, exist_ok=True)
+    ensure_compat_volume_link(name, "home", home_host)
+    ensure_compat_volume_link(name, "workspace", workspace_host)
     inject_jail_user(rootfs, uid, uid)
     mem_value = (parse_mem_mb(mem_mb) if mem_mb else
                  (parse_mem_max(mem) if mem else str(st["config"]["default_mem_max"])))
@@ -6710,18 +6808,24 @@ def create_instance(st: dict, name: str, user: str, cpu, mem, pids, port,
         "mem_max": mem_value,
         "mem_high": mem_high,
         "pids_max": (parse_pids_max(pids_num) if pids_num else (pids or str(st["config"]["default_pids_max"]))),
+        "home_host": home_host, "workspace_host": workspace_host,
         "state": "stopped", "service": f"dsh-mu-{name}",
         "upstream": {"host": f"127.0.0.1:{iport}", "cookie": "", "minted_at": 0},
         "created_at": int(time.time()),
     }
     st["instances"][name] = inst
-    seed_dsh_home(st, inst, f"{base}/home")
-    os.chown(f"{base}/home", uid, uid)
-    os.chown(f"{base}/workspace", uid, uid)
+    seed_dsh_home(st, inst, home_host)
+    os.chown(home_host, uid, uid)
+    os.chown(workspace_host, uid, uid)
     save_state(st)
     sync_all(st)
+    # Preinstall plugins need the instance record + rootfs/home to exist. Running
+    # this before those were created used the legacy fallback path (and failed to
+    # see the instance conf), which broke creation with relocated volumes.
+    with contextlib.suppress(Exception):
+        install_phase(load_state(), name, {"create"})
     run(["/sbin/rc-update", "add", f"dsh-mu-{name}", "default"], check=False)
-    size = run_out(f"du -sm {base}").split()[0]
+    size = str(sum(_du_mb(p) for p in (rootfs, home_host, workspace_host) if os.path.isdir(p)))
     # 新实例要立刻有自己的 nft 链 ✓ 否则 doctor 会报 "egress rules: no chain for <name>" ✗
     with contextlib.suppress(Exception):
         apply_egress(load_state())
@@ -7476,8 +7580,10 @@ def cmd_instance_status(args):
         if not inst:
             missing.append(name)
             continue
-        base = f"{INSTANCES_DIR}/{name}"
-        size = run_out(f"du -sm {base}").split()[0] if os.path.isdir(base) else "-"
+        size_paths = [f"{INSTANCES_DIR}/{name}/rootfs",
+                      instance_home_of(inst, name), instance_workspace_of(inst, name)]
+        size = str(sum(_du_mb(p) for p in size_paths if os.path.isdir(p))) if any(
+            os.path.isdir(p) for p in size_paths) else "-"
         # STATE is the *service unit's* idea of the world; on real machines that idea goes
         # stale ("stopped" while the port answers, or "started" while nothing runs), which is
         # exactly the signal-misalignment that made a working instance look dead. Report both:
@@ -7528,8 +7634,10 @@ def instance_preflight(st: dict, name: str) -> list[str]:
         `link:` dependency must be resolved against that directory, not `home/workspace`
     """
     problems: list[str] = []
+    inst = st["instances"].get(name) or {}
     base = f"{INSTANCES_DIR}/{name}"
-    home = f"{base}/home"
+    home = instance_home_of(inst, name)
+    workspace = instance_workspace_of(inst, name)
     rootfs = f"{base}/rootfs"
     prof = f"{home}/.dsh/profiles/web"
 
@@ -7582,7 +7690,7 @@ def instance_preflight(st: dict, name: str) -> list[str]:
                     if rel.startswith("../../"):
                         rel = rel[6:]
                     mapped = None
-                    for prefix, root in (("/home/dsh/workspace", f"{base}/workspace"),
+                    for prefix, root in (("/home/dsh/workspace", workspace),
                                          ("/home/dsh/.dsh", f"{home}/.dsh")):
                         if rel.startswith(prefix.lstrip("/")) or ("/" + rel).startswith(prefix):
                             mapped = root + "/" + rel.split(prefix.lstrip("/"), 1)[-1].lstrip("/")
@@ -7643,6 +7751,8 @@ def cmd_instance_rebuild(args):
         die(f"template missing ({TEMPLATE}); run: dsh-muctl install")
     base = f"{INSTANCES_DIR}/{name}"
     rootfs = f"{base}/rootfs"
+    home_host = instance_home_of(inst, name)
+    workspace_host = instance_workspace_of(inst, name)
     was_running = str(inst.get("state") or "") == "running"
     info(f"rebuilding {name}: copying template -> {rootfs}")
     if was_running:
@@ -7653,16 +7763,17 @@ def cmd_instance_rebuild(args):
     uid = int(inst.get("uid", 0))
     with contextlib.suppress(Exception):
         inject_jail_user(rootfs, uid, uid)
-    for volume in ("home", "workspace"):
-        os.makedirs(f"{base}/{volume}", exist_ok=True)
+    for volume, path in (("home", home_host), ("workspace", workspace_host)):
+        os.makedirs(path, exist_ok=True)
         with contextlib.suppress(OSError):
-            os.chown(f"{base}/{volume}", uid, uid)
+            os.chown(path, uid, uid)
+        ensure_compat_volume_link(name, volume, path)
     with contextlib.suppress(Exception):
         render_service(st, name)
     with contextlib.suppress(Exception):
         sync_instance_plans(st, name)
     with contextlib.suppress(Exception):
-        ensure_owner(name)
+        ensure_owner(st, name)
     if was_running:
         start_instance(st, name)
         info(f"{name}: rebuilt and started")
@@ -7705,6 +7816,31 @@ def cmd_instance_bind_user(args):
         info(f"instance {args.name} is now unbound (nobody can log in)")
 
 
+def _purge_instance_volumes(name: str, inst: dict) -> None:
+    """Delete the two volume roots (outside INSTANCES_DIR too) for --purge.
+
+    Never follow a symlink stored in state: the path is a volume root, not a
+    pointer; unlinking a symlink is safer than deleting its target.
+    """
+    base = os.path.normpath(f"{INSTANCES_DIR}/{name}")
+    forbidden = ("/", "/etc", "/usr", "/bin", "/sbin", "/lib", "/proc", "/sys", "/dev", "/run")
+    for path in (instance_home_of(inst, name), instance_workspace_of(inst, name)):
+        norm = os.path.normpath(str(path))
+        if norm == base or norm.startswith(base + os.sep):
+            continue
+        if norm in forbidden or any(norm.startswith(p + os.sep) for p in forbidden):
+            warn(f"refusing to purge unsafe volume path for {name}: {norm}")
+            continue
+        if os.path.islink(norm):
+            with contextlib.suppress(OSError):
+                os.unlink(norm)
+        elif os.path.isdir(norm):
+            shutil.rmtree(norm, ignore_errors=True)
+        elif os.path.exists(norm):
+            with contextlib.suppress(OSError):
+                os.unlink(norm)
+
+
 def cmd_instance_del(args):
     ensure_root()
     st = load_state()
@@ -7721,16 +7857,23 @@ def cmd_instance_del(args):
                 pass
         elif os.path.exists(path):
             os.unlink(path)
+    inst = st["instances"][args.name]
+    home_host = instance_home_of(inst, args.name)
+    workspace_host = instance_workspace_of(inst, args.name)
     if args.purge:
+        _purge_instance_volumes(args.name, inst)
         shutil.rmtree(f"{INSTANCES_DIR}/{args.name}", ignore_errors=True)
-        info(f"instance {args.name} purged (data deleted)")
+        info(f"instance {args.name} purged (data deleted at {home_host}, {workspace_host})")
     del st["instances"][args.name]
     for u in st["users"].values():
         if u.get("instance") == args.name:
             u["instance"] = ""
     save_state(st)
     sync_all(st)
-    info(f"instance {args.name} deleted" + ("" if args.purge else "; data kept under " + f"{INSTANCES_DIR}/{args.name}"))
+    if args.purge:
+        info(f"instance {args.name} deleted")
+    else:
+        info(f"instance {args.name} deleted; data kept at home={home_host} workspace={workspace_host}")
 
 
 RESTART_JOB = "/run/dsh-mu/restart-stale-job.json"
@@ -8203,12 +8346,52 @@ def instances_dir(name: str) -> str:
     return f"{INSTANCES_DIR}/{name}"
 
 
-def instance_home(name: str) -> str:
-    return f"{instances_dir(name)}/home"
+def instance_home_of(inst: dict, name: str) -> str:
+    """Host path for an instance's home volume (stored at creation)."""
+    return str((inst or {}).get("home_host") or f"{instances_dir(name)}/home")
 
 
-def instance_workspace(name: str) -> str:
-    return f"{instances_dir(name)}/workspace"
+def instance_workspace_of(inst: dict, name: str) -> str:
+    """Host path for an instance's workspace volume (stored at creation)."""
+    return str((inst or {}).get("workspace_host") or f"{instances_dir(name)}/workspace")
+
+
+def instance_home(name: str, st: dict | None = None) -> str:
+    if st is None:
+        with contextlib.suppress(Exception, SystemExit):
+            st = load_state()
+    inst = ((st or {}).get("instances") or {}).get(name) or {}
+    return instance_home_of(inst, name)
+
+
+def instance_workspace(name: str, st: dict | None = None) -> str:
+    if st is None:
+        with contextlib.suppress(Exception, SystemExit):
+            st = load_state()
+    inst = ((st or {}).get("instances") or {}).get(name) or {}
+    return instance_workspace_of(inst, name)
+
+
+def ensure_compat_volume_link(name: str, volume: str, actual: str) -> None:
+    """Keep the legacy host path usable for SMB/DAV/older consumers.
+
+    The real data lives at the creation-time path in state.json; the old
+    instances/<name>/{home,workspace} entry becomes a symlink when the paths
+    differ. This is a compatibility bridge, not the source of truth.
+    """
+    legacy = f"{instances_dir(name)}/{volume}"
+    actual = os.path.normpath(str(actual))
+    legacy = os.path.normpath(legacy)
+    if actual == legacy:
+        return
+    if os.path.islink(legacy):
+        if os.path.realpath(legacy) == os.path.realpath(actual):
+            return
+        die(f"legacy {volume} path already links elsewhere: {legacy} -> {os.readlink(legacy)}")
+    if os.path.lexists(legacy):
+        die(f"{volume} volume path conflict: {legacy} exists; move it before creating with the new template")
+    os.makedirs(os.path.dirname(legacy), exist_ok=True)
+    os.symlink(actual, legacy)
 
 
 def instance_profiles(name: str) -> list[str]:
@@ -12312,10 +12495,11 @@ def instance_running_runtime(name: str) -> str:
     # 认领进程：谁把 instances/<name>/home 挂进来，谁就是这个实例 ✓
     # 然后找 **挂载点正好是 /usr/local/lib/node_modules** 的那一行 → 它的 source 才是真正在用的运行时 ✓
     # （宿主上所有 squashfs 都挂载了，只看"有 runtimes/ 字样"会同时看到两个 ✗ 踩过）
+    home_host = instance_home(name)
     for d in _glob.glob("/proc/[0-9]*"):
         with contextlib.suppress(Exception):
             info = read_text(f"{d}/mountinfo") or ""
-            if not info or f"/instances/{name}/home" not in info:
+            if not info or home_host not in info:
                 continue
             for line in info.splitlines():
                 parts = line.split(" - ")
@@ -13497,7 +13681,7 @@ def write_instance_api_key(st: dict, name: str, key: str | None) -> str:
     if key is not None and len(str(key)) < 8:
         die(f"the API key looks too short ({len(str(key))} characters; at least 8)")
     inst = st["instances"][name]
-    path = f"{INSTANCES_DIR}/{name}/home/.dsh/.credentials.yaml"
+    path = f"{instance_home(name, st)}/.dsh/.credentials.yaml"
     os.makedirs(os.path.dirname(path), exist_ok=True)
     text = ""
     if os.path.exists(path):
@@ -13889,7 +14073,7 @@ def provider_patch_yaml(prov: dict, instance: str = "") -> str:
 
 def read_instance_api_key(st: dict, name: str) -> str | None:
     """The instance's own credential, if its store has one."""
-    path = f"{INSTANCES_DIR}/{name}/home/.dsh/.credentials.yaml"
+    path = f"{instance_home(name, st)}/.dsh/.credentials.yaml"
     text = read_text(path) or ""
     match = re.search(r"^\s*([A-Z0-9_]+):\s*(\S+)\s*$", text, re.M)
     for line in text.splitlines():
@@ -14798,6 +14982,7 @@ def _assistant_skill_config_set(st: dict, args: dict) -> dict:
     kind = next((k for _v, k_, k, _d, _doc in CONF_SCHEMA if k_ == key), "str")
     try:
         value = _conf_coerce(kind, args.get("value"))
+        validate_config_value(key, value)
     except (TypeError, ValueError) as exc:
         raise ValueError(str(exc))
     st["config"][key] = value
@@ -15316,7 +15501,7 @@ def resolved_provider(st: dict, name: str) -> dict:
         prov["preset"] = "deepseek"
         prov["implicit"] = True
     key, source = provider_credentials(st, name, prov.get("credentials_ref", "DEEPSEEK_API_KEY"))
-    patch_path = f"{INSTANCES_DIR}/{name}/home/.dsh-mu-provider.yml"
+    patch_path = f"{instance_home(name, st)}/.dsh-mu-provider.yml"
     return {
         "provider": prov,
         "key_source": source,
@@ -15341,7 +15526,7 @@ def write_provider(st: dict, name: str, preset: str, model: str | None = None) -
             die(f"model {model} is not in the {preset} catalog ({', '.join(sorted(known))})")
         prov["model"] = model
     inst["provider"] = prov
-    patch_path = f"{INSTANCES_DIR}/{name}/home/.dsh-mu-provider.yml"
+    patch_path = f"{instance_home(name, st)}/.dsh-mu-provider.yml"
     atomic_write(patch_path, provider_patch_yaml(prov, name), mode=0o644)
     uid = int(inst.get("uid", 0))
     os.chown(patch_path, uid, uid)
@@ -15359,7 +15544,7 @@ def cmd_instance_provider(args):
         return
     if args.preset == "clear":
         inst.pop("provider", None)
-        patch = f"{INSTANCES_DIR}/{args.name}/home/.dsh-mu-provider.yml"
+        patch = f"{instance_home(args.name, st)}/.dsh-mu-provider.yml"
         if os.path.exists(patch):
             os.unlink(patch)
         save_state(st)
@@ -17446,13 +17631,13 @@ def backup_members(with_instances: bool = False) -> list[str]:
     members += [rel(f"{GW_DIR}/{name}") for name in
                 ("users.json", "upstreams.json", "config.json")]
     if with_instances:
-        for name in sorted(load_state()["instances"]):
+        st = load_state()
+        for name in sorted(st["instances"]):
+            inst = st["instances"].get(name) or {}
             # Both persistent volumes. `home` is DSH_HOME (sessions, credentials,
-            # profiles); `workspace` is the *live* working directory - the jail
-            # bind-mounts it at /home/dsh/workspace, shadowing home/workspace, so
-            # backing up only `home` silently lost everything users wrote.
-            for volume in ("home", "workspace"):
-                path = f"{INSTANCES_DIR}/{name}/{volume}"
+            # profiles); `workspace` is the *live* working directory. Use the
+            # creation-time paths from state, never the current template.
+            for path in (instance_home_of(inst, name), instance_workspace_of(inst, name)):
                 if os.path.isdir(path):
                     members.append(rel(path))
     return members
@@ -17495,6 +17680,10 @@ def create_backup(out: str, with_instances: bool = False,
         "instances": sorted(st["instances"]),
         "ports": {name: int(inst.get("port", 0)) for name, inst in st["instances"].items()},
         "with_instances": bool(with_instances),
+        "instance_paths": {name: {
+            "home": instance_home_of(inst, name),
+            "workspace": instance_workspace_of(inst, name),
+        } for name, inst in st["instances"].items()},
         "members": members,
     }
     os.makedirs(os.path.dirname(os.path.abspath(out)) or ".", exist_ok=True)
@@ -17579,10 +17768,20 @@ def restore_plan(path: str) -> dict:
     # --with-instances a restore overwrites live user data, so "instance files:
     # yes" is not enough for an operator to decide.
     archived_volumes = []
-    for member in (manifest.get("members") or []):
-        rel_member = member.lstrip("./")
-        if f"{INSTANCES_DIR.lstrip('/')}/" in rel_member:
-            archived_volumes.append(rel_member)
+    # New archives record every instance's creation-time volume paths. Older
+    # archives only have the legacy layout, so keep the old fallback. A records-
+    # only backup has no volume files, even though its state names the paths.
+    if manifest.get("with_instances"):
+        for row in (manifest.get("instance_paths") or {}).values():
+            for key in ("home", "workspace"):
+                path = str((row or {}).get(key) or "").lstrip("/")
+                if path and path not in archived_volumes:
+                    archived_volumes.append(path)
+    if not archived_volumes:
+        for member in (manifest.get("members") or []):
+            rel_member = member.lstrip("./")
+            if f"{INSTANCES_DIR.lstrip('/')}/" in rel_member:
+                archived_volumes.append(rel_member)
     overwrites = sorted(v for v in archived_volumes if os.path.exists(f"/{v}"))
     archive_created = int(manifest.get("created") or 0)
     live_updated = int(current.get("updated_at") or 0)
@@ -21090,7 +21289,7 @@ def sync_instance_plans(st: dict, name: str) -> dict:
             render_market_feed(st)
     user = str(inst.get("user") or name)
     plans = plans_for_user(user)
-    patch_path = f"{INSTANCES_DIR}/{name}/home/.dsh-mu-provider.yml"
+    patch_path = f"{instance_home(name, st)}/.dsh-mu-provider.yml"
     if not plans:
         # No visible plans: still write the sandbox patch (the instance needs it),
         # and drop only the plan refs, never the rest of the credential store.
@@ -21101,7 +21300,7 @@ def sync_instance_plans(st: dict, name: str) -> dict:
         atomic_write(patch_path, (SANDBOX_PATCH or "[]") + "\n", mode=0o644)
         with contextlib.suppress(OSError):
             os.chown(patch_path, int(inst.get("uid", 0)), int(inst.get("uid", 0)))
-        cred_path = f"{INSTANCES_DIR}/{name}/home/.dsh/.credentials.yaml"
+        cred_path = f"{instance_home(name, st)}/.dsh/.credentials.yaml"
         if os.path.exists(cred_path):
             with contextlib.suppress(OSError):
                 write_instance_refs(cred_path, {}, int(inst.get("uid", 0)))
@@ -21169,7 +21368,7 @@ def sync_instance_plans(st: dict, name: str) -> dict:
         atomic_write(patch_path, yaml, mode=0o644)
     with contextlib.suppress(OSError):
         os.chown(patch_path, uid, uid)
-    cred_path = f"{INSTANCES_DIR}/{name}/home/.dsh/.credentials.yaml"
+    cred_path = f"{instance_home(name, st)}/.dsh/.credentials.yaml"
     write_instance_refs(cred_path, credentials, uid)
     return {"plans": len(plans), "patch": patch_path, "default_plan": default["id"],
             "refs": sorted(credentials)}
@@ -21673,15 +21872,47 @@ def sha512_crypt(password: str, salt: str, rounds: int = 5000) -> str:
     return "$6$" + salt[:16] + "$" + "".join(out)
 
 
+def _libcrypt_verify(stored: str, password: str) -> bool:
+    """Verify any libcrypt-supported hash (yescrypt on Debian, SHA-512 on Alpine).
+
+    Python 3.13 removed the `crypt` module and `openssl passwd` has no yescrypt,
+    so a Debian root account (default `$y$`) could not log in.
+    """
+    import ctypes
+    import ctypes.util
+    with contextlib.suppress(Exception):
+        import hmac as _hmac
+        import crypt as _crypt
+        got = _crypt.crypt(password, stored)
+        if got and _hmac.compare_digest(got, stored):
+            return True
+    try:
+        lib = ctypes.CDLL(ctypes.util.find_library("crypt") or "libcrypt.so.1")
+        crypt_r = getattr(lib, "crypt_r", None)
+        if crypt_r is None:
+            return False
+        crypt_r.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p]
+        crypt_r.restype = ctypes.c_char_p
+        # struct crypt_data is ~32 KiB on glibc; a larger aligned buffer is safe.
+        buf = ctypes.create_string_buffer(1 << 16)
+        out = crypt_r(password.encode("utf-8"), stored.encode("utf-8"),
+                      ctypes.cast(buf, ctypes.c_void_p))
+        if not out:
+            return False
+        return hmac.compare_digest(out.decode("utf-8", "replace"), stored)
+    except Exception:  # noqa: BLE001 - unsupported platform/library
+        return False
+
+
 def verify_shadow_password(stored: str, password: str) -> bool:
     """Check a password against a /etc/shadow hash without external tools."""
-    if not stored.startswith("$6$"):
-        return False
-    parts = stored.split("$")
-    if len(parts) < 4:
-        return False
-    salt = parts[2]
-    return sha512_crypt(password, salt) == stored
+    if stored.startswith("$6$"):
+        parts = stored.split("$")
+        if len(parts) >= 4:
+            salt = parts[2]
+            if sha512_crypt(password, salt) == stored:
+                return True
+    return _libcrypt_verify(stored, password)
 
 
 def provider_package_to_defn(pkg: dict) -> dict:
@@ -23107,8 +23338,9 @@ def cmd_config(args):
     kind = next(k for _v, key, k, _d, _doc in CONF_SCHEMA if key == args.key)
     try:
         value = _conf_coerce(kind, args.value)
-    except (TypeError, ValueError):
-        die(f"invalid value for {args.key}: {args.value!r} (kind: {kind})")
+        validate_config_value(args.key, value)
+    except (TypeError, ValueError) as exc:
+        die(f"invalid value for {args.key}: {args.value!r} ({exc})")
     cfg[args.key] = value
     save_config(cfg)
     # AI skill switches are read by the admin backend directly from the config file.
@@ -23808,7 +24040,7 @@ def doctor_checks(st: dict) -> list[dict]:
             want = str(inst.get("relay_token") or "")
             if not want:
                 continue
-            patch = f"{INSTANCES_DIR}/{inst_name}/home/.dsh-mu-provider.yml"
+            patch = f"{instance_home(inst_name, st)}/.dsh-mu-provider.yml"
             text = read_text(patch) or ""
             in_patch = re.findall(r"/mu-llm/([0-9a-f]{32})/", text)
             if in_patch and set(in_patch) != {want}:
@@ -23951,7 +24183,7 @@ def doctor_checks(st: dict) -> list[dict]:
     drifted = []
     for iname, iinst in sorted((load_state().get("instances") or {}).items()):
         iuser = str(iinst.get("user") or iname)
-        ppath = f"{INSTANCES_DIR}/{iname}/home/.dsh/profiles/web/cordis.patch.yml"
+        ppath = f"{instance_home_of(iinst, iname)}/.dsh/profiles/web/cordis.patch.yml"
         if not os.path.exists(ppath):
             continue
         expected = set()
@@ -23974,7 +24206,7 @@ def doctor_checks(st: dict) -> list[dict]:
     # "the config is right, curl works, the UI fails".
     stale = []
     for iname, iinst in sorted((load_state().get("instances") or {}).items()):
-        ppath = f"{INSTANCES_DIR}/{iname}/home/.dsh/profiles/web/cordis.patch.yml"
+        ppath = f"{instance_home_of(iinst, iname)}/.dsh/profiles/web/cordis.patch.yml"
         # 只有**在跑**的实例才存在"读的是不是当前 patch"的问题 ✓
         # 停着的实例下次启动自然会读到最新 ✓（以前会把它们也列进来 ✗ 平白无故报 WARN ✗）
         if str(iinst.get("state") or "") != "running":
@@ -24418,7 +24650,7 @@ def doctor_checks(st: dict) -> list[dict]:
             add(f"instance {name} rootfs", DOCTOR_FAIL, f"{rootfs} missing",
                 f"dsh-muctl instance del {name} --purge && dsh-muctl instance create {name} "
                 f"--user {owner or name}")
-        home = f"{INSTANCES_DIR}/{name}/home"
+        home = instance_home_of(inst, name)
         if not os.path.isdir(home):
             add(f"instance {name} home", DOCTOR_FAIL, f"{home} missing",
                 f"dsh-muctl instance del {name} --purge && dsh-muctl instance create {name} "

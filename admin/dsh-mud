@@ -544,7 +544,12 @@ def instance_view(st: dict, name: str) -> dict:
         "key_source": key_source,
         "service_installed": os.path.exists(f"/etc/init.d/dsh-mu-{name}"),
         "boot_start": os.path.exists(f"/etc/runlevels/default/dsh-mu-{name}"),
-        "disk_mb": mu._du_mb(f"{mu.INSTANCES_DIR}/{name}"),
+        "home_host": mu.instance_home_of(inst, name),
+        "workspace_host": mu.instance_workspace_of(inst, name),
+        "disk_mb": sum(mu._du_mb(p) for p in (
+            f"{mu.INSTANCES_DIR}/{name}/rootfs",
+            mu.instance_home_of(inst, name),
+            mu.instance_workspace_of(inst, name)) if os.path.isdir(p)),
         "log_bytes": (os.path.getsize(f"{mu.LOGS}/{name}.log")
                       if os.path.exists(f"{mu.LOGS}/{name}.log") else 0),
         "restarts": int(inst.get("restarts", 0)),
@@ -1033,7 +1038,7 @@ def private_models(st):
     """Each provider in each instance whose baseURL does not go through our relay."""
     rows = []
     for name, inst in sorted(st["instances"].items()):
-        base = f"/var/lib/dsh-mu/instances/{name}/home"
+        base = mu.instance_home_of(inst, name)
         prof = mu.instance_profile(name) if hasattr(mu, "instance_profile") else "web"
         pdir = f"{base}/.dsh/profiles/{prof}"
         found = []

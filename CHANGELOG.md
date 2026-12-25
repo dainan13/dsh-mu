@@ -3,6 +3,31 @@
      不要写机器名/IP/客户信息/验证数字/日志路径。
      判断方法：这句话换成任何一台机器还成立吗？不成立就不写在这里。 -->
 
+## 1.9.382（实例 home/workspace 宿主路径可配置）
+
+- 新增两个配置模板：
+  - `INSTANCE_HOME_TEMPLATE`（默认 `/var/lib/dsh-mu/instances/{name}/home`）
+  - `INSTANCE_WORK_TEMPLATE`（默认 `/var/lib/dsh-mu/instances/{name}/workspace`）
+  模板必须包含 `{name}`，仅对新建实例生效；已有实例保持创建时的路径。
+- `state.json` 的实例记录新增 `home_host` / `workspace_host` 绝对路径；升级时旧实例
+  自动回填旧的默认路径，不改动已有数据位置。
+- 实际 home/workspace 搬出 `INSTANCES_DIR` 时，在旧的
+  `instances/<name>/{home,workspace}` 路径保留兼容符号链接，供 SMB 扩展、DAV 和旧工具
+  继续从原路径访问；`INSTANCES_DIR` 本身仍用于 rootfs 和控制面数据，保持固定。
+- 实例创建、重建、purge、备份/恢复、磁盘统计、DSH 凭据/profile 路径、运行时归属识别
+  全部改为读取实例记录的实际路径；`instance rebuild` 同时修正属主赋值调用。
+- 自定义 home/workspace 根会按需挂入 gateway jail，内置 DAV/nginx 站点可以通过兼容
+  符号链接读取真实目录。
+- 配置页新增「实例存储路径（仅新建生效）」，配置值在 CLI 与 AI 助手 `config_set`
+  中都会校验：绝对路径、必须含 `{name}`、不能包含 `..` 或指向系统目录。
+- 文档：新增 `docs/41-实例存储路径.md`，更新 SMB 共享说明。
+- 修复：新建实例启用 preinstall 插件时，插件安装发生在实例记录/rootfs 创建之前，
+  会按旧默认路径准备数据，导致新实例使用自定义 home/workspace 时报路径冲突；现在
+  preinstall 在实例记录与 rootfs/home/workspace 就绪后执行。
+- 修复：Debian 系统管理员（root）登录 401。Debian 默认 shadow 使用 yescrypt
+  (`$y$`)，而 Python 3.13 已移除 `crypt` 模块、`openssl passwd` 不支持 yescrypt；
+  现在登录校验会回退到 libcrypt `crypt_r`，同时继续支持 `$6$`。
+
 ## 1.9.381（阶段 4：admin 只读 AI 助手 v1）
 
 - 管理台新增「AI 助手」页：诊断问答 + Skills 运维助手。支持原生 tool calling，一次问答内可

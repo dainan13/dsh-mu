@@ -34,6 +34,12 @@
   \\<host>\home       → /var/lib/dsh-mu/instances/%U/home
   \\<host>\workspace  → /var/lib/dsh-mu/instances/%U/workspace
 [home] 里的 workspace 由扩展在启动 smbd 前 bind mount 成真实工作区
+
+> 1.9.382+：平台支持把新实例的 home/workspace 配置到 `INSTANCE_HOME_TEMPLATE` /
+> `INSTANCE_WORK_TEMPLATE`。实际目录搬走后，平台在
+> `/var/lib/dsh-mu/instances/<name>/{home,workspace}` 保留兼容符号链接，因此本扩展仍可
+> 使用上述旧路径。Samba 跟随 symlink 或 bind mount 失败时，需要让扩展改为读取实例真实
+> 路径；详见 `docs/41-实例存储路径.md`。
 ```
 
 ## 3. 为什么用 nss_wrapper
