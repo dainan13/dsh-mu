@@ -399,7 +399,8 @@ export DSHMU_NAME="$NAME" DSHMU_MODE="$MODE" DSHMU_CMD="$CMD" \
 	ROOTFS INSTANCE_HOME INSTANCE_WORK PORT INST_UID INST_GID \
 	CGROUP_PATH DSH_HOST DSH_EXTRA_ARGS DSH_WORK_IN_JAIL EXTRA_MOUNTS RO_PATHS \
 	BUNDLED_PLUGINS_HOST BUNDLED_PLUGINS_JAIL PROBE_HOST PROBE_JAIL PROBE PROBE_HEARTBEAT_S \
-	DSH_RUNTIME_DIR DSH_RUNTIME_IN_JAIL DSH_HOME_IN_JAIL DSH_PERMISSION_MODE DSH_LAUNCH_ARGS KEEP_CAPS
+	DSH_RUNTIME_DIR DSH_RUNTIME_IN_JAIL DSH_HOME_IN_JAIL DSH_PERMISSION_MODE DSH_LAUNCH_ARGS KEEP_CAPS \
+	INSTANCE_PROXY INSTANCE_NO_PROXY
 export HOME=/home/dsh
 export DSH_HOME="$DSH_HOME_IN_JAIL"
 # The jail is the isolation boundary; DSH's own Linux sandbox backends (bwrap
@@ -410,6 +411,17 @@ export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export TERM="${TERM:-xterm}"
 export LANG="${LANG:-C.UTF-8}"
+
+# Per-instance outbound proxy. Clear any host-inherited proxy first so an
+# instance without a configured proxy cannot accidentally use the host's env.
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+if [ -n "${INSTANCE_PROXY:-}" ]; then
+	export HTTP_PROXY="$INSTANCE_PROXY" HTTPS_PROXY="$INSTANCE_PROXY" ALL_PROXY="$INSTANCE_PROXY"
+	export http_proxy="$INSTANCE_PROXY" https_proxy="$INSTANCE_PROXY" all_proxy="$INSTANCE_PROXY"
+fi
+if [ -n "${INSTANCE_NO_PROXY:-}" ]; then
+	export NO_PROXY="$INSTANCE_NO_PROXY" no_proxy="$INSTANCE_NO_PROXY"
+fi
 
 DSH_VER=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
 	"$DSH_RUNTIME_DIR/package.json" 2>/dev/null | head -1)

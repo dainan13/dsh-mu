@@ -3,6 +3,33 @@
      不要写机器名/IP/客户信息/验证数字/日志路径。
      判断方法：这句话换成任何一台机器还成立吗？不成立就不写在这里。 -->
 
+## 1.9.384（实例代理动态生效）
+
+- 新增动态代理 env 文件 `/home/dsh/.dsh-mu-proxy.env`：`sync`/配置变更时更新，不重启实例；
+- 实例 rootfs 的 `/usr/local/bin/bash` 改为包装器：启动前 source 上述文件，再执行真正的
+  `/bin/bash`。DSH bash 工具每次调用本来就是全新的 `bash -c`，因此修改
+  `instance_proxy` 后，**下一条 bash 工具命令即可使用新代理**，无需重启 DSH/实例；
+- 已有 DSH 进程、DSH 直接 spawn 的 Node/MCP/插件管理器子进程仍保留启动时环境；DSH 插件
+  管理器直接调用 `pnpm`，不经 bash，所以插件安装在旧进程里仍不会自动切代理；
+- 新实例、`instance rebuild` 和 `sync` 都会重新安装 bash 包装器；实例 rootfs 中非平台
+  安装的自定义 bash 文件不会被覆盖；
+- 文档更新 `docs/42-实例代理.md`。
+
+## 1.9.383（实例代理环境变量 / SOCKS5）
+
+- 新增全局配置 `INSTANCE_PROXY` / `INSTANCE_NO_PROXY`（CLI 键 `instance_proxy` / `instance_no_proxy`）：
+  - 注入实例内 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 及小写变量；支持
+    `http://`、`https://`、`socks5://`、`socks5h://`；
+  - `NO_PROXY` 默认 `127.0.0.1,localhost,::1`，避免本地 gateway/relay/实例请求被代理；
+  - 修改后重启实例生效；平台在 jail 启动时先清掉宿主继承的 proxy 变量，避免未配置实例
+    误用宿主环境；
+  - 代理 URL/NO_PROXY 在 CLI 与 AI 助手 `config_set` 中校验，拒绝含 shell 特殊字符的值；
+  - 配置页新增「实例代理」分组。
+- 说明：DSH 自身的 HTTP(S) 请求支持 HTTP(S) 代理，但不支持 SOCKS；`socks5://` /
+  `socks5h://` 主要对 `curl`、`git`、部分 `pip`/MCP 子进程生效。需要 DSH/Node 自身走代理时，
+  请把代理指向其 HTTP 端口（多数代理软件提供混合端口），或另加 HTTP→SOCKS5 桥。
+- 文档：新增 `docs/42-实例代理.md`。
+
 ## 1.9.382（实例 home/workspace 宿主路径可配置）
 
 - 新增两个配置模板：

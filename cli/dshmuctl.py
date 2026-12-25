@@ -28,6 +28,7 @@ import os
 import pwd
 import re
 import secrets
+import shlex
 import signal
 import shutil
 import select
@@ -140,6 +141,11 @@ CONF_SCHEMA: list[tuple[str, str, str, object, str]] = [
      "网关 nginx 监听端口"),
     ("INSTANCE_EGRESS", "instance_egress", "str", "no-intranet",
      "实例出网策略：open（不限制）/ no-intranet（禁内网，默认）/ allowlist（只允许白名单）"),
+    ("INSTANCE_PROXY", "instance_proxy", "str", "",
+     "实例内 http_proxy/https_proxy/all_proxy 环境变量；支持 http(s)://、socks5://、socks5h://；"
+     "DSH 自身只支持 HTTP(S) 代理，socks5 仅对 curl/git 等子进程有效；重启实例后生效"),
+    ("INSTANCE_NO_PROXY", "instance_no_proxy", "str", "127.0.0.1,localhost,::1",
+     "实例内 NO_PROXY/no_proxy（逗号分隔主机名/域名后缀）；默认让本地 gateway/relay 直连"),
     ("MEM_RECLAIM_FREE_MB", "mem_reclaim_free_mb", "int", 400,
      "客户机可用内存低于这个值时，平台自动回收一次页缓存（0 = 关闭；默认 400MB）。"
      "PVE 等虚拟化平台按'客户机占用的物理页'统计，页缓存会让主机看起来接近满载"),
@@ -473,9 +479,41 @@ def resolve_instance_path_template(value, name: str) -> str:
     return os.path.normpath(text.replace("{name}", name))
 
 
+def validate_instance_proxy_url(value) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if re.search(r"[\s\"'\\$`\x00-\x1f]", text):
+        raise ValueError("instance_proxy contains unsafe characters")
+    parsed = urlparse(text)
+    if parsed.scheme not in ("http", "https", "socks5", "socks5h"):
+        raise ValueError("instance_proxy scheme must be http, https, socks5 or socks5h")
+    try:
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid instance_proxy: {exc}")
+    if not host or not port:
+        raise ValueError("instance_proxy must include host and port")
+    return text
+
+
+def validate_instance_no_proxy(value) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if not re.fullmatch(r"[A-Za-z0-9._,:*\[\]\-]+", text):
+        raise ValueError("instance_no_proxy must be a comma-separated list of host/domain entries")
+    return text
+
+
 def validate_config_value(key: str, value) -> None:
     if key in ("instance_home_template", "instance_work_template"):
         validate_instance_path_template(key, value)
+    elif key == "instance_proxy":
+        validate_instance_proxy_url(value)
+    elif key == "instance_no_proxy":
+        validate_instance_no_proxy(value)
 
 
 # ------------------------------------------------------- 配置项的人话说明
@@ -485,6 +523,13 @@ CONF_HUMAN: dict[str, tuple[str, str, str]] = {
     "gateway_listen": ("网关监听端口", "对外 HTTP 端口（一般 80）", "重启网关后生效"),
     "instance_egress": ("实例出网策略", "open=不限制；no-intranet=禁内网（默认）；allowlist=只允许白名单", "立即生效"),
     "instance_egress_allow": ("出网白名单", "允许访问的 IP/CIDR，可带端口，逗号分隔", "立即生效"),
+    "instance_proxy": ("实例代理地址",
+                       "注入实例的 HTTP_PROXY/HTTPS_PROXY/ALL_PROXY；支持 http(s) 和 socks5(h)；"
+                       "DSH 自身仅支持 HTTP(S) 代理",
+                       "重启实例后生效"),
+    "instance_no_proxy": ("实例代理例外",
+                          "实例 NO_PROXY，逗号分隔；默认 127.0.0.1,localhost,::1",
+                          "重启实例后生效"),
     "hide_builtin_deepseek": ("隐藏内置 DeepSeek 通道", "内置通道直连 api.deepseek.com，实例里只有占位 key；默认隐藏", "执行 dsh-muctl sync 后生效"),
     "models_native": ("显示 DSH 原生模型页", "默认关闭（由客户端插件管理 key）；打开后用户能看到原生页", "执行 dsh-muctl sync 后生效"),
     "models_lock": ("锁定原生模型页", "给平台托管的 provider 隐藏编辑/删除按钮", "执行 dsh-muctl sync 后生效"),
@@ -1484,6 +1529,8 @@ def render_instance_conf(st: dict, name: str):
         "DSH_LAUNCH_ARGS=\"--patch /home/dsh/.dsh-mu-provider.yml\"",
         f"KEEP_CAPS=\"{st['config'].get('instance_keep_caps') or ''}\"",
         f"DSH_PERMISSION_MODE=\"{st['config'].get('instance_permission_mode', 'danger-full-access')}\"",
+        f"INSTANCE_PROXY={shlex.quote(str(st['config'].get('instance_proxy') or ''))}",
+        f"INSTANCE_NO_PROXY={shlex.quote(str(st['config'].get('instance_no_proxy') or ''))}",
         f"EXTRA_MOUNTS=\"{','.join(x for x in (str(inst.get('extra_mounts') or ''), ext_instance_mounts()) if x)}\"" ,
         # read-only, same-path binds for protected plugins (kernel-enforced EROFS)
         f"RO_PATHS=\"{','.join(protected_paths(name))}\"",
@@ -1499,6 +1546,10 @@ def render_instance_conf(st: dict, name: str):
         "",
     ]
     atomic_write(f"{INST_CONF_DIR}/{name}.conf", "\n".join(lines), mode=0o644)
+    with contextlib.suppress(Exception):
+        render_instance_proxy_env(st, name)
+    with contextlib.suppress(Exception):
+        ensure_proxy_bash_wrapper(name)
 
 
 def systemd_write_unit(name: str, text: str, enable: bool = True) -> bool:
@@ -8370,6 +8421,73 @@ def instance_workspace(name: str, st: dict | None = None) -> str:
             st = load_state()
     inst = ((st or {}).get("instances") or {}).get(name) or {}
     return instance_workspace_of(inst, name)
+
+
+PROXY_BASH_WRAPPER_MARKER = "# dsh-mu proxy env wrapper"
+PROXY_BASH_WRAPPER = """#!/bin/sh
+# dsh-mu proxy env wrapper
+if [ -r /home/dsh/.dsh-mu-proxy.env ]; then
+    . /home/dsh/.dsh-mu-proxy.env
+fi
+exec /bin/bash "$@"
+"""
+
+
+def render_instance_proxy_env(st: dict, name: str) -> None:
+    """Write the reloadable env file read by the instance bash wrapper.
+
+    DSH's bash tool starts a fresh PATH-resolved bash for every command, so
+    changing this file affects the next command without restarting DSH.
+    Direct Node/plugin-install children of the old DSH process still keep the
+    environment they were started with.
+    """
+    inst = (st.get("instances") or {}).get(name)
+    if not inst:
+        return
+    home = instance_home_of(inst, name)
+    if not os.path.isdir(home):
+        return
+    proxy = str(st["config"].get("instance_proxy") or "")
+    no_proxy = str(st["config"].get("instance_no_proxy") or "")
+    lines = [
+        "# generated by dsh-muctl - reloadable instance proxy environment",
+        "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy",
+    ]
+    if proxy:
+        q = shlex.quote(proxy)
+        lines += [f"export HTTP_PROXY={q}", f"export HTTPS_PROXY={q}",
+                  f"export ALL_PROXY={q}", f"export http_proxy={q}",
+                  f"export https_proxy={q}", f"export all_proxy={q}"]
+    if no_proxy:
+        q = shlex.quote(no_proxy)
+        lines += [f"export NO_PROXY={q}", f"export no_proxy={q}"]
+    path = f"{home}/.dsh-mu-proxy.env"
+    atomic_write(path, "\n".join(lines) + "\n", mode=0o600)
+    with contextlib.suppress(OSError):
+        uid = int(inst.get("uid", 0))
+        gid = int(inst.get("gid", uid))
+        os.chown(path, uid, gid)
+
+
+def ensure_proxy_bash_wrapper(name: str) -> None:
+    """Replace the template's /usr/local/bin/bash symlink with the wrapper.
+
+    The wrapper is replaced in the instance rootfs only; it is re-applied by
+    render_instance_conf on sync/start/rebuild. Unknown custom bash files are
+    left alone.
+    """
+    rootfs = f"{INSTANCES_DIR}/{name}/rootfs"
+    path = f"{rootfs}/usr/local/bin/bash"
+    if not os.path.isdir(rootfs) or not os.path.isdir(os.path.dirname(path)):
+        return
+    if os.path.islink(path):
+        os.unlink(path)
+    elif os.path.exists(path):
+        if PROXY_BASH_WRAPPER_MARKER not in (read_text(path) or ""):
+            return
+    if (read_text(path) or "") == PROXY_BASH_WRAPPER:
+        return
+    atomic_write(path, PROXY_BASH_WRAPPER, mode=0o755)
 
 
 def ensure_compat_volume_link(name: str, volume: str, actual: str) -> None:
